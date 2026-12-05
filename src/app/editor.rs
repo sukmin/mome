@@ -8,7 +8,8 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::text_edit::TextEditState;
 use egui::{
     Align, Color32, Context, Event, EventFilter, FontId, Frame, Galley, Id, ImeEvent, Margin, Pos2,
-    Response, ScrollArea, Stroke, StrokeKind, TextBuffer, TextEdit, Ui, Vec2,
+    Rangef, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextBuffer, TextEdit, Ui,
+    UiBuilder, Vec2,
 };
 
 use crate::find::Match;
@@ -41,6 +42,8 @@ pub struct Editor {
     pending_focus: bool,
     pending_select: Option<(usize, usize)>,
     scroll_to_cursor: bool,
+    /// Like `scroll_to_cursor`, but scrolls only as far as it takes to see the cursor.
+    reveal_cursor: bool,
     /// Selection (anchor, cursor) as of the last frame the text area had focus.
     /// egui collapses the selection of an unfocused `TextEdit`, but menus, the
     /// right-click menu and the find bar still need it.
@@ -81,7 +84,8 @@ pub struct ShowOptions<'a> {
     pub line_numbers: Option<LineNumbers>,
 }
 
-/// The column of line numbers left of the text.
+/// The column of line numbers left of the text. It stays where it is while long
+/// lines are scrolled sideways.
 #[derive(Clone, Copy)]
 pub struct LineNumbers {
     /// How many lines the document has, which decides how wide the column is.
@@ -90,8 +94,8 @@ pub struct LineNumbers {
     pub current_line: usize,
     pub color: Color32,
     pub current_color: Color32,
-    /// Behind the numbers: they stay in place while long lines scroll under them.
     pub background: Color32,
+    /// The line between the numbers and the text.
     pub border: Color32,
 }
 
@@ -127,6 +131,7 @@ impl Editor {
             pending_focus: true,
             pending_select: None,
             scroll_to_cursor: false,
+            reveal_cursor: false,
             last_selection: (0, 0),
         }
     }
@@ -347,20 +352,32 @@ impl Editor {
         };
         let id = self.id;
         let scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);
+        let reveal_cursor = std::mem::take(&mut self.reveal_cursor);
         let ctx = ui.ctx().clone();
         let selection_before = if ctx.memory(|m| m.has_focus(id)) {
             self.stored_selection(&ctx).unwrap_or(self.last_selection)
         } else {
             self.last_selection
         };
-        let mut area = scroll
-            .id_salt("mome-editor-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut available = ui.available_size();
-                let gutter = opts.line_numbers.map(|numbers| (numbers, numbers.width(ui, &opts.font)));
-                // The text area, `available` wide at least, wherever `ui` puts it.
-                let mut text_area = |ui: &mut Ui, available: Vec2| {
+        // The line numbers have a column of their own beside what scrolls, not over it:
+        // egui then keeps the text cursor in view right of the column by itself.
+        let full = ui.available_rect_before_wrap();
+        let column = opts.line_numbers.map(|numbers| {
+            let width = numbers.width(ui, &opts.font).min(full.width());
+            let rect = Rect::from_min_max(full.min, Pos2::new(full.left() + width, full.bottom()));
+            // Not `click_and_drag()`, which would also make it a stop for the Tab key.
+            (numbers, ui.interact(rect, id.with("line-numbers"), Sense::CLICK | Sense::DRAG))
+        });
+        let text_rect = match &column {
+            Some((_, column)) => Rect::from_min_max(column.rect.right_top(), full.max),
+            None => full,
+        };
+        let scrolled = ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
+            scroll
+                .id_salt("mome-editor-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let available = ui.available_size();
                     let margins = TEXT_MARGIN.sum();
                     let width = if wrap {
                         available.x
@@ -389,38 +406,33 @@ impl Editor {
                     if let Some((at, replacement)) = opts.hint {
                         paint_hint(ui, &out.galley, out.galley_pos, at, replacement, opts);
                     }
-                    if scroll_to_cursor {
+                    if scroll_to_cursor || reveal_cursor {
                         if let Some(range) = TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()) {
                             let rect = out
                                 .galley
                                 .pos_from_cursor(range.primary)
                                 .translate(out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(rect.expand(4.0), Some(Align::Center));
+                            if scroll_to_cursor {
+                                ui.scroll_to_rect(rect.expand(4.0), Some(Align::Center));
+                            } else {
+                                // Only as far as it takes, and at a line's start all the way back.
+                                let margin = Vec2::new(f32::from(TEXT_MARGIN.left), 0.0);
+                                ui.scroll_to_rect(rect.expand2(margin), None);
+                            }
                         }
                     }
                     out
-                };
-                match gutter {
-                    None => text_area(ui, available),
-                    Some((numbers, width)) => {
-                        // The numbers get a column of their own, left of the text area.
-                        available.x = (available.x - width).max(0.0);
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let left = ui.cursor().left();
-                            ui.add_space(width);
-                            let out = text_area(ui, available);
-                            paint_line_numbers(ui, &out.galley, out.galley_pos, left, width, &numbers, &opts.font);
-                            out
-                        })
-                        .inner
-                    }
-                }
-            });
-        if ctx.dragged_id() == Some(id) {
+                })
+        });
+        let mut area = scrolled.inner;
+        let on_column = column
+            .as_ref()
+            .is_some_and(|(_, column)| column.contains_pointer() || column.dragged());
+        if ctx.dragged_id() == Some(id) || on_column {
             // egui's scroll areas ignore the wheel while anything is dragged, but a
             // selection being dragged must be able to go on past what is in view. The
             // text under the pointer then changes, and the selection follows next frame.
+            // The line numbers are outside the scroll area and turn the wheel for it.
             let mut delta = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
             if wrap {
                 delta.x = 0.0;
@@ -434,6 +446,10 @@ impl Editor {
             }
         }
         let output = area.inner;
+        if let Some((numbers, column)) = &column {
+            let rows = area.inner_rect.y_range();
+            paint_line_numbers(ui, &output.galley, output.galley_pos, column.rect, rows, numbers, &opts.font);
+        }
 
         let response = output.response.response;
         let right_click = response.hovered()
@@ -448,9 +464,52 @@ impl Editor {
                 self.last_selection = selection;
             }
         }
+        if let Some((_, column)) = &column {
+            self.point_at_line_numbers(&ctx, column, &output.galley, output.galley_pos, selection_before);
+        }
         ShowOutput {
             changed: response.changed(),
             response,
+        }
+    }
+
+    /// The mouse on the line numbers: a press puts the cursor at the start of that
+    /// line and a drag selects from there, as in the margin of the text before there
+    /// were numbers. The keyboard stays with the text.
+    fn point_at_line_numbers(
+        &mut self,
+        ctx: &Context,
+        column: &Response,
+        galley: &Galley,
+        origin: Pos2,
+        before: (usize, usize),
+    ) {
+        let (pos, pressed, down, shift, clicked) = ctx.input(|i| {
+            let p = &i.pointer;
+            (p.interact_pos(), p.primary_pressed(), p.primary_down(), i.modifiers.shift, p.any_click())
+        });
+        let held = column.is_pointer_button_down_on();
+        if !held && !column.drag_stopped() && !(clicked && column.contains_pointer()) {
+            return;
+        }
+        let mut selection = before;
+        if let (true, true, false, Some(pos)) = (held, down, self.composing, pos) {
+            // Over the numbers it is the start of the row; dragged out over the text,
+            // the character there.
+            let x = if pos.x < column.rect.right() { 0.0 } else { pos.x - origin.x };
+            let cursor = galley.cursor_from_pos(Vec2::new(x, pos.y - origin.y)).index.0;
+            // While held, the anchor is the one this put there on the press.
+            let anchor = if pressed && !shift { cursor } else { before.0 };
+            selection = (anchor, cursor);
+        }
+        // egui takes a click outside the text for leaving it, and an unfocused
+        // `TextEdit` forgets its selection.
+        self.store_selection(ctx, selection);
+        self.last_selection = selection;
+        ctx.memory_mut(|m| m.request_focus(self.id));
+        if selection != before {
+            self.reveal_cursor = true;
+            ctx.request_repaint();
         }
     }
 }
@@ -618,25 +677,22 @@ fn visible_line_numbers(galley: &Galley, origin: Pos2, top: f32, bottom: f32) ->
     visible
 }
 
-/// Paints the column of line numbers, `width` wide and starting at `left` (where the
-/// text area's contents start: left of the view once long lines are scrolled).
+/// Paints the `column` of line numbers: the numbers of the lines whose rows are in
+/// view, which is `rows` high (the scroll area without its horizontal scroll bar).
 fn paint_line_numbers(
     ui: &Ui,
     galley: &Galley,
     origin: Pos2,
-    left: f32,
-    width: f32,
+    column: Rect,
+    rows: Rangef,
     numbers: &LineNumbers,
     font: &FontId,
 ) {
-    let clip = ui.clip_rect();
-    // Stays at the edge of the view; lines scrolled sideways go under it.
-    let left = left.max(clip.left());
-    let column = egui::Rect::from_min_max(Pos2::new(left, clip.top()), Pos2::new(left + width, clip.bottom()));
     let painter = ui.painter();
     painter.rect_filled(column, 0.0, numbers.background);
     painter.vline(column.right() - 0.5, column.y_range(), Stroke::new(1.0, numbers.border));
-    for (line, top) in visible_line_numbers(galley, origin, clip.top(), clip.bottom()) {
+    let painter = ui.painter_at(Rect::from_x_y_ranges(column.x_range(), rows));
+    for (line, top) in visible_line_numbers(galley, origin, rows.min, rows.max) {
         let color = if line == numbers.current_line { numbers.current_color } else { numbers.color };
         // Laid out like the text, so that the digits sit on the line's baseline.
         let format = TextFormat {
@@ -971,6 +1027,157 @@ mod tests {
         // A line whose first row is above the view keeps its number (cut off).
         let seen = visible_line_numbers(&galley, Pos2::ZERO, 1.0, 2.0);
         assert_eq!(seen, [(1, 0.0)]);
+    }
+
+    /// A focused text area with line numbers and the cursor at the start, in a 400×300
+    /// window, and where the text is on screen.
+    fn numbered_editor(text: &mut String, wrap: bool) -> (Context, Editor, ShowOptions<'static>, egui::Rect) {
+        let ctx = Context::default();
+        let mut editor = Editor::new();
+        let opts = ShowOptions {
+            wrap,
+            line_numbers: numbered(text.lines().count()),
+            ..options(None, &[])
+        };
+        ctx.memory_mut(|m| m.request_focus(editor.id));
+        editor.store_selection(&ctx, (0, 0));
+        let rect = settled(&ctx, &mut editor, text, &opts, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(editor.id)));
+        (ctx, editor, opts, rect)
+    }
+
+    /// The frame with `events` and then as many as an animated scroll takes.
+    fn settled(ctx: &Context, editor: &mut Editor, text: &mut String, opts: &ShowOptions, events: Vec<Event>) -> egui::Rect {
+        frame_with(ctx, editor, text, opts, events);
+        for _ in 0..60 {
+            frame_with(ctx, editor, text, opts, vec![]);
+        }
+        frame_with(ctx, editor, text, opts, vec![])
+    }
+
+    fn key(key: egui::Key) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Where the text cursor is drawn: left of the cursor's character.
+    fn cursor_x(ctx: &Context, editor: &Editor, text_rect: egui::Rect, column: usize) -> f32 {
+        assert_eq!(editor.cursor(ctx), column);
+        let advance = ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), 'a'));
+        text_rect.left() + f32::from(TEXT_MARGIN.left) + column as f32 * advance
+    }
+
+    /// The numbers stand beside what scrolls: on a long line that is not wrapped, the
+    /// cursor coming back to the left must not end up behind them. The view follows the
+    /// cursor exactly as it does at the window's edge without the numbers.
+    #[test]
+    fn the_cursor_is_never_behind_the_line_numbers() {
+        // How far the view is scrolled sideways after each key.
+        let walk = |numbers: bool| -> Vec<f32> {
+            let mut text = format!("{}\nshort\n", "abcdefghij".repeat(60));
+            let (ctx, mut editor, opts, _) = numbered_editor(&mut text, false);
+            let opts = ShowOptions {
+                line_numbers: opts.line_numbers.filter(|_| numbers),
+                ..opts
+            };
+            let start = settled(&ctx, &mut editor, &mut text, &opts, vec![]);
+            // Where the text area begins: the window's edge, or where the column ends.
+            let edge = start.left();
+            assert_eq!(edge > 30.0, numbers);
+            assert!(cursor_x(&ctx, &editor, start, 0) > edge);
+            let mut scrolled = Vec::new();
+            let mut press = |pressed: egui::Key, column: usize| {
+                let seen = settled(&ctx, &mut editor, &mut text, &opts, key(pressed));
+                let x = cursor_x(&ctx, &editor, seen, column);
+                assert!(x >= edge && x <= 400.0, "{pressed:?} to {column}: {x} is not in {edge}..400");
+                scrolled.push(edge - seen.left());
+            };
+            press(egui::Key::End, 600);
+            for back in 1..=80 {
+                press(egui::Key::ArrowLeft, 600 - back);
+            }
+            press(egui::Key::Home, 0);
+            press(egui::Key::End, 600);
+            press(egui::Key::Home, 0);
+            scrolled
+        };
+        let (with_numbers, plain) = (walk(true), walk(false));
+        assert!(with_numbers[0] > 1000.0 && with_numbers[80] < with_numbers[0], "{with_numbers:?}");
+        // (egui stops a point short of the very start, with or without the numbers.)
+        assert!(with_numbers[83] < 2.0, "{with_numbers:?}");
+        // Once the cursor has reached the left edge, and back at the start of the line.
+        assert_eq!(with_numbers[70..=81], plain[70..=81]);
+        assert_eq!(with_numbers[83], plain[83]);
+    }
+
+    /// A press on a line's number is a press at the start of that line, and what is
+    /// typed next goes there.
+    #[test]
+    fn the_line_numbers_take_the_mouse_for_the_text() {
+        let mut text = "fn main() {}\nlet x = 1;\nthird\n".to_owned();
+        let (ctx, mut editor, opts, rect) = numbered_editor(&mut text, true);
+        let line_height = 14.0 * crate::fonts::EDITOR_LINE_HEIGHT;
+        let number = |line: f32| Pos2::new(15.0, rect.top() + f32::from(TEXT_MARGIN.top) + line_height * (line - 0.5));
+        assert!(number(1.0).x < rect.left());
+
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::PointerMoved(number(2.0))]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![button(number(2.0), true)]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![button(number(2.0), false)]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(editor.id)));
+        assert_eq!(editor.selection(&ctx), (13, 13));
+        // The numbers never have the keyboard themselves: with the text unfocused, the
+        // Tab key goes straight to it.
+        ctx.memory_mut(|m| m.surrender_focus(editor.id));
+        frame_with(&ctx, &mut editor, &mut text, &opts, key(egui::Key::Tab));
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(editor.id)), "{:?}", ctx.memory(|m| m.focused()));
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::Text("Z".to_owned())]);
+        assert_eq!(text, "fn main() {}\nZlet x = 1;\nthird\n");
+
+        // Dragged down the numbers: whole lines.
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::PointerMoved(number(1.0))]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![button(number(1.0), true)]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::PointerMoved(number(3.0))]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+        assert_eq!(editor.selection(&ctx), (0, 25));
+        // And on over the text: up to the character there.
+        let in_text = Pos2::new(rect.left() + 200.0, number(2.0).y);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::PointerMoved(in_text)]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![button(in_text, false)]);
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+        assert_eq!(editor.selection(&ctx), (0, 24));
+        assert!(ctx.memory(|m| m.has_focus(editor.id)));
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::Text("Q".to_owned())]);
+        assert_eq!(text, "Q\nthird\n");
+    }
+
+    #[test]
+    fn the_wheel_over_the_line_numbers_scrolls_the_text() {
+        let mut text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        let (ctx, mut editor, opts, start) = numbered_editor(&mut text, true);
+        let over_numbers = Pos2::new(15.0, 150.0);
+        assert!(over_numbers.x < start.left());
+        frame_with(&ctx, &mut editor, &mut text, &opts, vec![Event::PointerMoved(over_numbers)]);
+        let scrolled = settled(&ctx, &mut editor, &mut text, &opts, vec![wheel(Vec2::new(0.0, -200.0))]);
+        assert!((scrolled.top() - (start.top() - 200.0)).abs() < 1.0, "{scrolled:?}");
+        assert_eq!(scrolled.left(), start.left());
     }
 
     /// The same once the wheel has been turned by `delta` and its smoothing has run out.

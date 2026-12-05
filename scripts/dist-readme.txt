@@ -46,7 +46,7 @@ Dockerfile 색 강조
   Dockerfile, Dockerfile.dev, web.dockerfile, Containerfile 같은 이름의 파일을 열면
   명령어, 옵션, 문자열, 변수를 색으로 구분하고 주석은 옅게 보여 줍니다.
 
-Rust 색 강조·코드 정리
+Rust 색 강조·줄 번호·코드 정리
   .rs 파일을 열면 키워드, 문자열, 숫자, 주석, 속성, 타입, 함수를 색으로 구분하고,
   본문 왼쪽에 줄 번호를 보여 줍니다([보기 > 줄 번호 표시 (Rust 파일)]로 끌 수 있습니다).
   Ctrl+Alt+L(또는 메뉴 모음 오른쪽의 [Rust 정리])을 누르면 이 컴퓨터에 설치된 rustfmt로
