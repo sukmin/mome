@@ -139,6 +139,8 @@ pub struct Settings {
     pub show_status_bar: bool,
     /// Mark zero-width characters, special spaces and the like in the text.
     pub show_invisible: bool,
+    /// Run rustfmt over a Rust file whenever it is saved by hand.
+    pub rust_format_on_save: bool,
     pub font: FontChoice,
     /// Named `placement` rather than `window`, which held egui points before; an old
     /// `window` entry is ignored.
@@ -159,6 +161,7 @@ impl Default for Settings {
             word_wrap: true,
             show_status_bar: true,
             show_invisible: true,
+            rust_format_on_save: false,
             font: FontChoice::default(),
             placement: None,
             recent_files: Vec::new(),

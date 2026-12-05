@@ -26,6 +26,7 @@ use crate::print::PrintState;
 use crate::session::{Session, SessionRecord};
 use crate::settings::{Settings, WindowPlacement};
 use crate::stats::TextStats;
+use crate::syntax::Language;
 use crate::theme::{self, Palette};
 use crate::placement;
 use crate::time::LocalTime;
@@ -264,6 +265,9 @@ impl MomeApp {
                     "UpdateRestart" => Cmd::TestUpdateRestart,
                     "ToggleDark" => Cmd::ToggleDark,
                     "FormatJson" => Cmd::FormatJson,
+                    "FormatRust" => Cmd::FormatRust,
+                    "Save" => Cmd::Save,
+                    "Reformat" => Cmd::Reformat,
                     "FindInvisible" => Cmd::FindInvisible,
                     "ToggleReader" => Cmd::ToggleReader,
                     "ZoomIn" => Cmd::ZoomIn,
@@ -287,6 +291,11 @@ impl MomeApp {
 
     fn palette(&self) -> Palette {
         theme::palette(self.settings.dark_mode)
+    }
+
+    /// The language of the document, if it is one whose syntax is colored.
+    fn language(&self) -> Option<Language> {
+        self.doc.path.as_deref().and_then(Language::of)
     }
 
     // ----- documents -------------------------------------------------------------
@@ -414,11 +423,12 @@ impl MomeApp {
     fn pick_open_path(&mut self, frame: &eframe::Frame) -> Option<PathBuf> {
         let mut dialog = rfd::FileDialog::new()
             .set_title("열기")
-            .add_filter("텍스트 파일 (*.txt, *.md, *.json, *.canvas)", &["txt", "md", "json", "canvas"])
+            .add_filter("텍스트 파일 (*.txt, *.md, *.json, *.canvas, *.rs)", &["txt", "md", "json", "canvas", "rs"])
             .add_filter("텍스트 문서 (*.txt)", &["txt"])
             .add_filter("Markdown (*.md)", &["md"])
             .add_filter("JSON (*.json)", &["json"])
             .add_filter("옵시디언 캔버스 (*.canvas)", &["canvas"])
+            .add_filter("Rust (*.rs)", &["rs"])
             .add_filter("모든 파일 (*.*)", &["*"])
             .set_parent(frame);
         if let Some(dir) = self.doc.path.as_deref().and_then(Path::parent) {
@@ -448,11 +458,12 @@ impl MomeApp {
     }
 
     fn pick_save_path(&self, frame: &eframe::Frame, title: &str) -> Option<PathBuf> {
-        const TYPES: [(&str, &str); 4] = [
+        const TYPES: [(&str, &str); 5] = [
             ("텍스트 문서 (*.txt)", "txt"),
             ("Markdown (*.md)", "md"),
             ("JSON (*.json)", "json"),
             ("옵시디언 캔버스 (*.canvas)", "canvas"),
+            ("Rust (*.rs)", "rs"),
         ];
         // The current file's type comes first, so the dialog does not offer to add ".txt".
         let ext = self.doc.path.as_deref().and_then(Path::extension).map(|e| e.to_string_lossy().to_lowercase());
@@ -500,6 +511,10 @@ impl MomeApp {
             });
             return false;
         }
+        // 서식 > 저장할 때 Rust 코드 정리: once the save is going ahead, and by the
+        // name the file is getting. Not for the automatic saves (which do not come
+        // through here): they must not move the code about under the cursor.
+        let unformatted = self.format_rust_before_save(ctx, path);
         let bytes = match self.doc.encode() {
             Ok(bytes) => bytes,
             Err(unrepresentable) => {
@@ -548,7 +563,10 @@ impl MomeApp {
         });
         self.sync_session(ctx);
         self.session.write_record();
-        self.notify(format!("{}에 저장했습니다.", self.doc.title()));
+        match unformatted {
+            Some(why) => self.notify_warning(format!("저장했지만 Rust 코드는 정리하지 못했습니다. {why}")),
+            None => self.notify(format!("{}에 저장했습니다.", self.doc.title())),
+        }
         if let Some(after) = after {
             self.continue_after(ctx, None, after);
         }
@@ -972,12 +990,7 @@ impl MomeApp {
                     hint_border: p.accent,
                     marks: if self.settings.show_invisible { &self.invisible.marks } else { &[] },
                     mark_color: p.invisible,
-                    dockerfile: self
-                        .doc
-                        .path
-                        .as_deref()
-                        .filter(|path| crate::dockerfile::is_dockerfile(path))
-                        .map(|_| p.syntax),
+                    syntax: self.language().map(|language| (language, p.syntax)),
                 };
                 let output = self.editor.show(ui, &mut self.doc.text, &opts);
                 if output.changed {

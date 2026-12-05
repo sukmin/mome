@@ -46,6 +46,12 @@ Dockerfile 색 강조
   Dockerfile, Dockerfile.dev, web.dockerfile, Containerfile 같은 이름의 파일을 열면
   명령어, 옵션, 문자열, 변수를 색으로 구분하고 주석은 옅게 보여 줍니다.
 
+Rust 색 강조·코드 정리
+  .rs 파일을 열면 키워드, 문자열, 숫자, 주석, 속성, 타입, 함수를 색으로 구분합니다.
+  Ctrl+Alt+L(또는 메뉴 모음 오른쪽의 [Rust 정리])을 누르면 이 컴퓨터에 설치된 rustfmt로
+  코드를 정리합니다(cargo fmt와 같은 결과, Ctrl+Z로 되돌리기). Rust 툴체인이 설치되어 있어야 합니다.
+  [서식 > 저장할 때 Rust 코드 정리]를 켜면 Ctrl+S로 저장할 때마다 정리합니다.
+
 Windows를 끌 때
   mome를 켜 둔 채 Windows를 끄거나 다시 시작하면, 다음 로그인 때 mome가 다시 열리고
   저장하지 않은 내용까지 그대로 돌아옵니다.
@@ -63,6 +69,7 @@ Windows를 끌 때
   Ctrl+G                   줄로 이동
   Ctrl+Shift+I             보이지 않는 문자 찾기
   Ctrl+E                   읽기 모드 / 편집 모드 (Markdown·캔버스)
+  Ctrl+Alt+L               코드 정리 (Rust·JSON)
   Insert                   삽입 / 겹쳐쓰기 전환 (상태 표시줄에 표시)
   Ctrl+더하기 / 빼기 / 0     확대 / 축소 / 기본 크기로 복원
   F1                       단축키 전체 보기

@@ -1,6 +1,6 @@
 //! Commands from menus, shortcuts and the status bar.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Event, Key, KeyboardShortcut, Modifiers};
 
@@ -12,6 +12,8 @@ use crate::encoding::{Encoding, LineEnding};
 use crate::history::RevisionKind;
 use crate::placement;
 use crate::print::{self, PrintJob, PrintOutcome};
+use crate::rustfmt;
+use crate::syntax::Language;
 use crate::theme;
 use crate::win;
 
@@ -55,6 +57,10 @@ pub enum Cmd {
     ToggleWrap,
     Font,
     FormatJson,
+    FormatRust,
+    /// Ctrl+Alt+L: whichever of the two fits the document.
+    Reformat,
+    ToggleRustFormatOnSave,
     ToggleReader,
     ZoomIn,
     ZoomOut,
@@ -80,6 +86,7 @@ pub enum Cmd {
 
 const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+const CMD_ALT: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
 
 /// Keyboard shortcuts. More specific modifiers must come first: egui ignores
 /// extra Shift/Alt when matching.
@@ -101,6 +108,8 @@ const SHORTCUTS: &[(Modifiers, Key, Cmd)] = &[
     (CMD, Key::H, Cmd::Replace),
     (CMD, Key::G, Cmd::GoTo),
     (CMD, Key::E, Cmd::ToggleReader),
+    // IntelliJ's "Reformat Code".
+    (CMD_ALT, Key::L, Cmd::Reformat),
     (Modifiers::NONE, Key::F5, Cmd::TimeDate),
     (CMD, Key::Plus, Cmd::ZoomIn),
     (CMD, Key::Equals, Cmd::ZoomIn),
@@ -126,6 +135,7 @@ pub(super) const SHORTCUT_HELP: &[(&str, &str)] = &[
     ("Ctrl+Shift+I", "보이지 않는 문자 찾기"),
     ("Ctrl+G", "줄로 이동"),
     ("Ctrl+E", "읽기 모드 / 편집 모드 전환 (Markdown·캔버스)"),
+    ("Ctrl+Alt+L", "코드 정리 (Rust는 rustfmt로, JSON은 들여쓰기)"),
     ("F5", "시간/날짜 삽입"),
     ("Insert", "삽입 / 겹쳐쓰기 전환"),
     ("Ctrl+더하기 / 빼기 / 0", "확대 / 축소 / 기본 크기로 복원"),
@@ -156,6 +166,8 @@ pub fn shortcut_text(cmd: &Cmd) -> &'static str {
         Cmd::FindInvisible => "Ctrl+Shift+I",
         Cmd::GoTo => "Ctrl+G",
         Cmd::ToggleReader => "Ctrl+E",
+        // One key for both: only the one that fits the document can be chosen.
+        Cmd::FormatJson | Cmd::FormatRust => "Ctrl+Alt+L",
         Cmd::SelectAll => "Ctrl+A",
         Cmd::TimeDate => "F5",
         Cmd::ToggleOverwrite => "Insert",
@@ -248,6 +260,8 @@ impl MomeApp {
                 | Cmd::TimeDate
                 | Cmd::FindInvisible
                 | Cmd::FormatJson => self.set_reading(false),
+                // A canvas is JSON underneath; a Markdown note has nothing to reformat.
+                Cmd::Reformat if self.is_json() => self.set_reading(false),
                 _ => {}
             }
         }
@@ -351,6 +365,25 @@ impl MomeApp {
                 self.open_dialog(Dialog::Font(Box::new(picker)));
             }
             Cmd::FormatJson => self.format_json(ctx),
+            Cmd::FormatRust => self.format_rust(ctx),
+            Cmd::Reformat => {
+                if self.language() == Some(Language::Rust) {
+                    self.format_rust(ctx);
+                } else if self.is_json() {
+                    self.format_json(ctx);
+                } else {
+                    self.notify("코드 정리는 Rust(.rs)와 JSON(.json) 파일에서 쓸 수 있습니다.".to_owned());
+                }
+            }
+            Cmd::ToggleRustFormatOnSave => {
+                let on = !self.settings.rust_format_on_save;
+                self.change_settings(|s| s.rust_format_on_save = on);
+                self.notify(if on {
+                    "이제 Rust(.rs) 파일을 저장(Ctrl+S)할 때마다 rustfmt로 코드를 정리합니다.".to_owned()
+                } else {
+                    "저장할 때 Rust 코드를 정리하지 않습니다.".to_owned()
+                });
+            }
             Cmd::ToggleReader => {
                 if self.view_kind().is_some() {
                     let on = !self.viewer.on;
@@ -444,6 +477,79 @@ impl MomeApp {
                     &format!("{line}줄 {column}열 근처의 JSON 형식이 올바르지 않습니다. 커서를 그 위치로 옮겼습니다."),
                 );
             }
+        }
+    }
+
+    /// Replaces the text with what rustfmt makes of it, as one undoable step that
+    /// leaves the cursor by the code it was at. Returns whether anything changed,
+    /// and what rustfmt left as it was, if it said so.
+    ///
+    /// `file`: where the document is (or is about to be saved), which decides the
+    /// edition and the `rustfmt.toml`.
+    fn apply_rustfmt(&mut self, ctx: &egui::Context, file: Option<&Path>) -> Result<(bool, Option<String>), rustfmt::Error> {
+        let done = rustfmt::format(&self.doc.text, file)?;
+        let changed = done.text != self.doc.text;
+        if changed {
+            let at = rustfmt::follow_cursor(&self.doc.text, self.editor.cursor(ctx), &done.text);
+            self.editor.apply_edit(ctx, &mut self.doc.text, done.text, (at, at));
+            self.on_text_changed();
+        }
+        Ok((changed, done.warning))
+    }
+
+    /// 서식 > Rust 코드 정리: formats the document with rustfmt, or shows where the
+    /// code is wrong.
+    fn format_rust(&mut self, ctx: &egui::Context) {
+        const TITLE: &str = "Rust 코드를 정리할 수 없습니다";
+        if self.language() != Some(Language::Rust) {
+            self.notify("Rust 코드 정리는 Rust(.rs) 파일에서 쓸 수 있습니다.".to_owned());
+            return;
+        }
+        let file = self.doc.path.clone();
+        match self.apply_rustfmt(ctx, file.as_deref()) {
+            Ok((false, _)) => self.notify("이미 정리된 Rust 코드입니다.".to_owned()),
+            Ok((true, None)) => self.notify("Rust 코드를 정리했습니다. Ctrl+Z로 되돌릴 수 있습니다.".to_owned()),
+            Ok((true, Some(left))) => {
+                self.notify_warning(format!("Rust 코드를 정리했지만 rustfmt가 그대로 둔 곳이 있습니다: {left}"));
+            }
+            Err(rustfmt::Error::Missing) => self.show_error(
+                TITLE,
+                "이 컴퓨터에서 rustfmt를 찾지 못했습니다.\n\n\
+                 rustfmt는 Rust 툴체인(https://rustup.rs)과 함께 설치됩니다. 이미 설치했다면 \
+                 명령 프롬프트에서 rustup component add rustfmt 를 실행한 뒤 mome를 다시 열어 보세요.",
+            ),
+            Err(rustfmt::Error::Syntax { message, at }) => {
+                let place = at.map(|(line, column)| {
+                    // rustfmt counts as the status bar does; stay on the line it names.
+                    let total = self.stats.total_chars();
+                    let start = self.stats.line_start(line).unwrap_or(total);
+                    let end = self.stats.line_start(line + 1).map_or(total, |next| next - 1);
+                    let at = (start + column.saturating_sub(1)).min(end);
+                    self.editor.select(at, at);
+                    format!("{line}줄 {column}열 근처의 코드를 Rust로 읽지 못했습니다. 커서를 그 위치로 옮겼습니다.")
+                });
+                let place = place.unwrap_or_else(|| "코드를 Rust로 읽지 못했습니다.".to_owned());
+                self.show_error(TITLE, &format!("{place}\n\nrustfmt: {message}"));
+            }
+            Err(rustfmt::Error::Failed(message)) => self.show_error(TITLE, &message),
+        }
+    }
+
+    /// 서식 > 저장할 때 Rust 코드 정리: formats the document about to be saved as the
+    /// Rust file `path`. Code that cannot be formatted is saved as it is; returns
+    /// why (one line, for the status bar), to say so once it is saved.
+    pub(super) fn format_rust_before_save(&mut self, ctx: &egui::Context, path: &Path) -> Option<String> {
+        if !self.settings.rust_format_on_save || Language::of(path) != Some(Language::Rust) {
+            return None;
+        }
+        match self.apply_rustfmt(ctx, Some(path)) {
+            Ok(_) => None,
+            Err(rustfmt::Error::Missing) => Some("rustfmt를 찾지 못했습니다.".to_owned()),
+            Err(rustfmt::Error::Syntax { message, at: Some((line, column)) }) => {
+                Some(format!("{line}줄 {column}열: {message}"))
+            }
+            Err(rustfmt::Error::Syntax { message, at: None }) => Some(message),
+            Err(rustfmt::Error::Failed(message)) => Some(message.lines().next().unwrap_or_default().to_owned()),
         }
     }
 

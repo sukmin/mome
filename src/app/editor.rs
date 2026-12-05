@@ -11,8 +11,8 @@ use egui::{
     Response, ScrollArea, Stroke, StrokeKind, TextBuffer, TextEdit, Ui, Vec2,
 };
 
-use crate::dockerfile;
 use crate::find::Match;
+use crate::syntax::Language;
 use crate::theme::SyntaxColors;
 
 pub const ZOOM_MIN: u32 = 10;
@@ -74,8 +74,9 @@ pub struct ShowOptions<'a> {
     /// Character indices of invisible characters to mark, ascending.
     pub marks: &'a [usize],
     pub mark_color: Color32,
-    /// Set when the document is a Dockerfile, to color its syntax.
-    pub dockerfile: Option<SyntaxColors>,
+    /// The language the document is written in and the colors for its syntax, if
+    /// it is one that is colored.
+    pub syntax: Option<(Language, SyntaxColors)>,
 }
 
 pub struct ShowOutput {
@@ -414,8 +415,9 @@ fn layout_job(text: &str, opts: &ShowOptions, wrap_width: f32) -> LayoutJob {
         ..Default::default()
     };
     // Worked out from this very text, so unlike the matches never out of step with it.
-    let colored: Vec<(Range<usize>, Color32)> = match opts.dockerfile {
-        Some(colors) => dockerfile::spans(text)
+    let colored: Vec<(Range<usize>, Color32)> = match opts.syntax {
+        Some((language, colors)) => language
+            .spans(text)
             .into_iter()
             .map(|span| (span.range, colors.of(span.kind)))
             .collect(),
@@ -642,6 +644,7 @@ mod tests {
     const FG: Color32 = Color32::from_rgb(1, 2, 3);
     const SYNTAX: SyntaxColors = crate::theme::LIGHT.syntax;
 
+    /// With `dockerfile`: colored as a Dockerfile.
     fn options(dockerfile: Option<SyntaxColors>, highlights: &[Match]) -> ShowOptions<'_> {
         ShowOptions {
             font: FontId::monospace(14.0),
@@ -657,7 +660,7 @@ mod tests {
             hint_border: Color32::BLACK,
             marks: &[],
             mark_color: Color32::BLACK,
-            dockerfile,
+            syntax: dockerfile.map(|colors| (Language::Dockerfile, colors)),
         }
     }
 
@@ -685,6 +688,32 @@ mod tests {
         assert_eq!(
             pieces(&job),
             [("# 주석", SYNTAX.comment), ("\n", FG), ("FROM", SYNTAX.keyword), (" a\n", FG)]
+        );
+    }
+
+    #[test]
+    fn rust_is_colored() {
+        let text = "// 주석\nfn 함수() -> u8 { 1 }";
+        let opts = ShowOptions {
+            syntax: Some((Language::Rust, SYNTAX)),
+            ..options(None, &[])
+        };
+        let job = layout_job(text, &opts, 100.0);
+        assert_eq!(job.text, text);
+        assert_eq!(
+            pieces(&job),
+            [
+                ("// 주석", SYNTAX.comment),
+                ("\n", FG),
+                ("fn", SYNTAX.keyword),
+                (" ", FG),
+                ("함수", SYNTAX.function),
+                ("() -> ", FG),
+                ("u8", SYNTAX.type_name),
+                (" { ", FG),
+                ("1", SYNTAX.number),
+                (" }", FG),
+            ]
         );
     }
 

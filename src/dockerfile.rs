@@ -9,28 +9,12 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::syntax::{Kind, Span};
+
 /// Bigger files stay plain: the colors are worked out for every layout.
 const MAX_TEXT_LEN: usize = 256 * 1024;
 /// How far a `${` looks for its `}`, so a long line of unclosed ones stays quick.
 const MAX_BRACED_VARIABLE: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
-    Comment,
-    /// Instructions, the words that act like them (`AS`), here-document markers.
-    Keyword,
-    /// `--from=` style flags and parser directives.
-    Flag,
-    /// Strings and here-document bodies.
-    Quoted,
-    Variable,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Span {
-    pub range: Range<usize>,
-    pub kind: Kind,
-}
 
 /// Whether `path` names a Dockerfile: `Dockerfile`, `Dockerfile.dev`, `web.dockerfile`,
 /// or the same with Podman's `Containerfile`.

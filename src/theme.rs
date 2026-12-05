@@ -5,27 +5,36 @@ use egui::{
     Visuals,
 };
 
-use crate::dockerfile::Kind;
+use crate::syntax::Kind;
 
-/// Colors of Dockerfile syntax in the text area.
+/// Colors of syntax (Dockerfile, Rust) in the text area.
 #[derive(Clone, Copy)]
 pub struct SyntaxColors {
-    /// Faint, so the comments stay out of the way of the instructions.
+    /// Faint, so the comments stay out of the way of the code.
     pub comment: Color32,
+    /// Documentation: a comment still, but one that is meant to be read.
+    pub doc: Color32,
     pub keyword: Color32,
     pub flag: Color32,
     pub quoted: Color32,
     pub variable: Color32,
+    pub number: Color32,
+    pub type_name: Color32,
+    pub function: Color32,
 }
 
 impl SyntaxColors {
     pub fn of(&self, kind: Kind) -> Color32 {
         match kind {
             Kind::Comment => self.comment,
+            Kind::Doc => self.doc,
             Kind::Keyword => self.keyword,
             Kind::Flag => self.flag,
             Kind::Quoted => self.quoted,
             Kind::Variable => self.variable,
+            Kind::Number => self.number,
+            Kind::Type => self.type_name,
+            Kind::Function => self.function,
         }
     }
 }
@@ -64,10 +73,14 @@ pub const LIGHT: Palette = Palette {
     invisible: Color32::from_rgb(0xD0, 0x00, 0x70),
     syntax: SyntaxColors {
         comment: Color32::from_rgb(0xA0, 0xA0, 0xA0),
+        doc: Color32::from_rgb(0x6E, 0x8B, 0x6E),
         keyword: Color32::from_rgb(0x00, 0x5F, 0xB8),
         flag: Color32::from_rgb(0x7A, 0x3E, 0x9D),
         quoted: Color32::from_rgb(0x1E, 0x7B, 0x34),
         variable: Color32::from_rgb(0xA0, 0x4B, 0x00),
+        number: Color32::from_rgb(0xB4, 0x53, 0x09),
+        type_name: Color32::from_rgb(0x26, 0x7F, 0x99),
+        function: Color32::from_rgb(0x79, 0x5E, 0x26),
     },
 };
 
@@ -86,10 +99,14 @@ pub const DARK: Palette = Palette {
     invisible: Color32::from_rgb(0xFF, 0x5F, 0xB0),
     syntax: SyntaxColors {
         comment: Color32::from_rgb(0x6A, 0x6A, 0x6A),
+        doc: Color32::from_rgb(0x7A, 0x9A, 0x7A),
         keyword: Color32::from_rgb(0x56, 0x9C, 0xD6),
         flag: Color32::from_rgb(0xC5, 0x86, 0xC0),
         quoted: Color32::from_rgb(0x8B, 0xC4, 0x8A),
         variable: Color32::from_rgb(0xE0, 0xA4, 0x58),
+        number: Color32::from_rgb(0xE5, 0x94, 0x6B),
+        type_name: Color32::from_rgb(0x4E, 0xC9, 0xB0),
+        function: Color32::from_rgb(0xDC, 0xDC, 0xAA),
     },
 };
 

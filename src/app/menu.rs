@@ -1,10 +1,12 @@
-//! Menu bar, plus the dark-mode, 읽기/편집 and JSON 정리 buttons in the top-right corner.
+//! Menu bar, plus the dark-mode, 읽기/편집, JSON 정리 and Rust 정리 buttons in the
+//! top-right corner.
 
 use egui::{Align, Button, Color32, Frame, Layout, Margin, RichText, Sense, Ui, Vec2};
 
 use super::commands::shortcut_text;
 use super::{Cmd, MomeApp};
 use crate::encoding::{Encoding, LineEnding};
+use crate::syntax::Language;
 use crate::theme;
 
 const MENU_WIDTH: f32 = 250.0;
@@ -29,6 +31,9 @@ impl MomeApp {
                         }
                         if self.is_json() && self.reading().is_none() {
                             self.json_button(ui);
+                        }
+                        if self.language() == Some(Language::Rust) {
+                            self.rust_button(ui);
                         }
                     });
                 });
@@ -157,6 +162,10 @@ impl MomeApp {
         ui.separator();
         let json = self.is_json();
         self.item(ui, "JSON 정리", Cmd::FormatJson, json);
+        let rust = self.language() == Some(Language::Rust);
+        self.item(ui, "Rust 코드 정리", Cmd::FormatRust, rust);
+        let on_save = self.settings.rust_format_on_save;
+        self.check_item(ui, "저장할 때 Rust 코드 정리", on_save, Cmd::ToggleRustFormatOnSave);
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
@@ -231,7 +240,7 @@ impl MomeApp {
     }
 
     /// Whether 서식 > JSON 정리 applies: a .json file, or untitled text that starts like JSON.
-    fn is_json(&self) -> bool {
+    pub(super) fn is_json(&self) -> bool {
         match &self.doc.path {
             Some(path) => path
                 .extension()
@@ -245,6 +254,14 @@ impl MomeApp {
         let tip = "JSON을 들여쓰기해 보기 좋게 정리합니다. 키 순서와 값은 그대로 두며, Ctrl+Z로 되돌릴 수 있습니다.";
         if ui.button("{ } JSON 정리").on_hover_text(tip).clicked() {
             self.pending_cmds.push(Cmd::FormatJson);
+        }
+    }
+
+    /// The "Rust 정리" button next to the theme switch, shown for Rust files.
+    fn rust_button(&mut self, ui: &mut Ui) {
+        let tip = "rustfmt로 코드를 정리합니다(cargo fmt와 같은 결과). Ctrl+Alt+L로도 되고, Ctrl+Z로 되돌릴 수 있습니다.";
+        if ui.button("Rust 정리").on_hover_text(tip).clicked() {
+            self.pending_cmds.push(Cmd::FormatRust);
         }
     }
 
