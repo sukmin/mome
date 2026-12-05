@@ -67,6 +67,7 @@ pub enum Cmd {
     ZoomReset,
     ToggleStatusBar,
     ToggleShowInvisible,
+    ToggleLineNumbers,
     ToggleDark,
     // 인코딩
     SetEncoding(Encoding),
@@ -402,6 +403,14 @@ impl MomeApp {
             Cmd::ToggleShowInvisible => {
                 let show = !self.settings.show_invisible;
                 self.change_settings(|s| s.show_invisible = show);
+            }
+            Cmd::ToggleLineNumbers => {
+                let show = !self.settings.show_line_numbers;
+                self.change_settings(|s| s.show_line_numbers = show);
+                if show && self.language() != Some(Language::Rust) {
+                    // Nothing changes on screen now: say where it will.
+                    self.notify("줄 번호는 Rust(.rs) 파일을 열었을 때 왼쪽에 표시합니다.".to_owned());
+                }
             }
             Cmd::ToggleDark => {
                 let dark = !self.settings.dark_mode;

@@ -267,6 +267,8 @@ impl MomeApp {
                     "FormatJson" => Cmd::FormatJson,
                     "FormatRust" => Cmd::FormatRust,
                     "Save" => Cmd::Save,
+                    "ToggleLineNumbers" => Cmd::ToggleLineNumbers,
+                    "ToggleWrap" => Cmd::ToggleWrap,
                     "Reformat" => Cmd::Reformat,
                     "FindInvisible" => Cmd::FindInvisible,
                     "ToggleReader" => Cmd::ToggleReader,
@@ -296,6 +298,11 @@ impl MomeApp {
     /// The language of the document, if it is one whose syntax is colored.
     fn language(&self) -> Option<Language> {
         self.doc.path.as_deref().and_then(Language::of)
+    }
+
+    /// 보기 > 줄 번호 표시: lines are numbered in Rust files.
+    fn shows_line_numbers(&self) -> bool {
+        self.settings.show_line_numbers && self.language() == Some(Language::Rust)
     }
 
     // ----- documents -------------------------------------------------------------
@@ -991,6 +998,14 @@ impl MomeApp {
                     marks: if self.settings.show_invisible { &self.invisible.marks } else { &[] },
                     mark_color: p.invisible,
                     syntax: self.language().map(|language| (language, p.syntax)),
+                    line_numbers: self.shows_line_numbers().then(|| editor::LineNumbers {
+                        line_count: self.stats.line_count(),
+                        current_line: self.stats.line_col(self.editor.cursor(ui.ctx())).0,
+                        color: p.syntax.comment,
+                        current_color: p.weak,
+                        background: p.editor_bg,
+                        border: p.border,
+                    }),
                 };
                 let output = self.editor.show(ui, &mut self.doc.text, &opts);
                 if output.changed {

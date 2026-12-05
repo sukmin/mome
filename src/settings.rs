@@ -139,6 +139,8 @@ pub struct Settings {
     pub show_status_bar: bool,
     /// Mark zero-width characters, special spaces and the like in the text.
     pub show_invisible: bool,
+    /// Number the lines of Rust files in a column left of the text.
+    pub show_line_numbers: bool,
     /// Run rustfmt over a Rust file whenever it is saved by hand.
     pub rust_format_on_save: bool,
     pub font: FontChoice,
@@ -161,6 +163,7 @@ impl Default for Settings {
             word_wrap: true,
             show_status_bar: true,
             show_invisible: true,
+            show_line_numbers: true,
             rust_format_on_save: false,
             font: FontChoice::default(),
             placement: None,

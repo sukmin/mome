@@ -77,6 +77,37 @@ pub struct ShowOptions<'a> {
     /// The language the document is written in and the colors for its syntax, if
     /// it is one that is colored.
     pub syntax: Option<(Language, SyntaxColors)>,
+    /// Set to number the lines in a column left of the text.
+    pub line_numbers: Option<LineNumbers>,
+}
+
+/// The column of line numbers left of the text.
+#[derive(Clone, Copy)]
+pub struct LineNumbers {
+    /// How many lines the document has, which decides how wide the column is.
+    pub line_count: usize,
+    /// The one-based line the cursor is on, whose number stands out.
+    pub current_line: usize,
+    pub color: Color32,
+    pub current_color: Color32,
+    /// Behind the numbers: they stay in place while long lines scroll under them.
+    pub background: Color32,
+    pub border: Color32,
+}
+
+/// Room for at least this many digits, so that the text does not shift when a short
+/// file gets its tenth line.
+const MIN_LINE_NUMBER_DIGITS: usize = 3;
+/// Space left of the line numbers and between them and the line that closes the column.
+const LINE_NUMBER_PAD: f32 = 8.0;
+
+impl LineNumbers {
+    /// How wide the column is in the editor's font.
+    fn width(&self, ui: &Ui, font: &FontId) -> f32 {
+        let digits = self.line_count.max(1).to_string().len().max(MIN_LINE_NUMBER_DIGITS);
+        let widest = ui.fonts_mut(|f| ('0'..='9').map(|c| f.glyph_width(font, c)).fold(0.0, f32::max));
+        (LINE_NUMBER_PAD * 2.0 + digits as f32 * widest).ceil()
+    }
 }
 
 pub struct ShowOutput {
@@ -326,45 +357,65 @@ impl Editor {
             .id_salt("mome-editor-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let available = ui.available_size();
-                let margins = TEXT_MARGIN.sum();
-                let width = if wrap {
-                    available.x
-                } else {
-                    // Without wrapping the text can be wider than the window; size the
-                    // widget to the text so the horizontal scroll bar works.
-                    let galley = layouter(ui, &*text as &dyn TextBuffer, f32::INFINITY);
-                    (galley.size().x + margins.x + 20.0).max(available.x)
+                let mut available = ui.available_size();
+                let gutter = opts.line_numbers.map(|numbers| (numbers, numbers.width(ui, &opts.font)));
+                // The text area, `available` wide at least, wherever `ui` puts it.
+                let mut text_area = |ui: &mut Ui, available: Vec2| {
+                    let margins = TEXT_MARGIN.sum();
+                    let width = if wrap {
+                        available.x
+                    } else {
+                        // Without wrapping the text can be wider than the window; size the
+                        // widget to the text so the horizontal scroll bar works.
+                        let galley = layouter(ui, &*text as &dyn TextBuffer, f32::INFINITY);
+                        (galley.size().x + margins.x + 20.0).max(available.x)
+                    };
+                    let edit = TextEdit::multiline(text)
+                        .id(id)
+                        .font(opts.font.clone())
+                        .text_color(opts.text_color)
+                        .frame(Frame::NONE.inner_margin(TEXT_MARGIN))
+                        .event_filter(EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        })
+                        .desired_width(width)
+                        .min_size(Vec2::new(width, available.y))
+                        .layouter(&mut layouter);
+                    let out = edit.show(ui);
+                    paint_marks(ui, &out.galley, out.galley_pos, opts.marks, opts.mark_color);
+                    if let Some((at, replacement)) = opts.hint {
+                        paint_hint(ui, &out.galley, out.galley_pos, at, replacement, opts);
+                    }
+                    if scroll_to_cursor {
+                        if let Some(range) = TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()) {
+                            let rect = out
+                                .galley
+                                .pos_from_cursor(range.primary)
+                                .translate(out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(rect.expand(4.0), Some(Align::Center));
+                        }
+                    }
+                    out
                 };
-                let edit = TextEdit::multiline(text)
-                    .id(id)
-                    .font(opts.font.clone())
-                    .text_color(opts.text_color)
-                    .frame(Frame::NONE.inner_margin(TEXT_MARGIN))
-                    .event_filter(EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    })
-                    .desired_width(width)
-                    .min_size(Vec2::new(width, available.y))
-                    .layouter(&mut layouter);
-                let out = edit.show(ui);
-                paint_marks(ui, &out.galley, out.galley_pos, opts.marks, opts.mark_color);
-                if let Some((at, replacement)) = opts.hint {
-                    paint_hint(ui, &out.galley, out.galley_pos, at, replacement, opts);
-                }
-                if scroll_to_cursor {
-                    if let Some(range) = TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()) {
-                        let rect = out
-                            .galley
-                            .pos_from_cursor(range.primary)
-                            .translate(out.galley_pos.to_vec2());
-                        ui.scroll_to_rect(rect.expand(4.0), Some(Align::Center));
+                match gutter {
+                    None => text_area(ui, available),
+                    Some((numbers, width)) => {
+                        // The numbers get a column of their own, left of the text area.
+                        available.x = (available.x - width).max(0.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let left = ui.cursor().left();
+                            ui.add_space(width);
+                            let out = text_area(ui, available);
+                            paint_line_numbers(ui, &out.galley, out.galley_pos, left, width, &numbers, &opts.font);
+                            out
+                        })
+                        .inner
                     }
                 }
-                out
             });
         if ctx.dragged_id() == Some(id) {
             // egui's scroll areas ignore the wheel while anything is dragged, but a
@@ -547,6 +598,59 @@ fn paint_hint(ui: &Ui, galley: &Galley, origin: Pos2, at: usize, replacement: &s
     painter.galley(rect.min + pad, text, color);
 }
 
+/// The lines of `galley` that are on screen and the number each has: (one-based
+/// line, top of its first row). A line wrapped over several rows has one number.
+fn visible_line_numbers(galley: &Galley, origin: Pos2, top: f32, bottom: f32) -> Vec<(usize, f32)> {
+    let mut visible = Vec::new();
+    let mut line = 1;
+    let mut starts_line = true;
+    for row in &galley.rows {
+        let rect = row.rect().translate(origin.to_vec2());
+        if rect.top() > bottom {
+            break;
+        }
+        if starts_line && rect.bottom() >= top {
+            visible.push((line, rect.top()));
+        }
+        starts_line = row.ends_with_newline;
+        line += usize::from(starts_line);
+    }
+    visible
+}
+
+/// Paints the column of line numbers, `width` wide and starting at `left` (where the
+/// text area's contents start: left of the view once long lines are scrolled).
+fn paint_line_numbers(
+    ui: &Ui,
+    galley: &Galley,
+    origin: Pos2,
+    left: f32,
+    width: f32,
+    numbers: &LineNumbers,
+    font: &FontId,
+) {
+    let clip = ui.clip_rect();
+    // Stays at the edge of the view; lines scrolled sideways go under it.
+    let left = left.max(clip.left());
+    let column = egui::Rect::from_min_max(Pos2::new(left, clip.top()), Pos2::new(left + width, clip.bottom()));
+    let painter = ui.painter();
+    painter.rect_filled(column, 0.0, numbers.background);
+    painter.vline(column.right() - 0.5, column.y_range(), Stroke::new(1.0, numbers.border));
+    for (line, top) in visible_line_numbers(galley, origin, clip.top(), clip.bottom()) {
+        let color = if line == numbers.current_line { numbers.current_color } else { numbers.color };
+        // Laid out like the text, so that the digits sit on the line's baseline.
+        let format = TextFormat {
+            font_id: font.clone(),
+            color,
+            line_height: Some(font.size * crate::fonts::EDITOR_LINE_HEIGHT),
+            ..Default::default()
+        };
+        let number = ui.fonts_mut(|f| f.layout_job(LayoutJob::single_section(line.to_string(), format)));
+        let x = column.right() - LINE_NUMBER_PAD - number.size().x;
+        painter.galley(Pos2::new(x, top), number, color);
+    }
+}
+
 /// Marks the invisible characters at character indices `marks` (ascending) that are
 /// on screen: a box around those that take up space, and a bar with a small
 /// triangle on top where a zero-width one sits.
@@ -661,6 +765,7 @@ mod tests {
             marks: &[],
             mark_color: Color32::BLACK,
             syntax: dockerfile.map(|colors| (Language::Dockerfile, colors)),
+            line_numbers: None,
         }
     }
 
@@ -771,20 +876,101 @@ mod tests {
     /// Runs one frame of a 400×300 window that shows only the text area, without a
     /// real window or real input. Returns where the text is on screen.
     fn frame(ctx: &Context, editor: &mut Editor, text: &mut String, wrap: bool, events: Vec<Event>) -> egui::Rect {
+        let opts = ShowOptions {
+            wrap,
+            ..options(None, &[])
+        };
+        frame_with(ctx, editor, text, &opts, events)
+    }
+
+    fn frame_with(ctx: &Context, editor: &mut Editor, text: &mut String, opts: &ShowOptions, events: Vec<Event>) -> egui::Rect {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
             time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
             events,
             ..Default::default()
         };
-        let opts = ShowOptions {
-            wrap,
-            ..options(None, &[])
-        };
         let mut rect = egui::Rect::NOTHING;
-        ctx.run_ui(input, |ui| rect = editor.show(ui, text, &opts).response.rect)
+        ctx.run_ui(input, |ui| rect = editor.show(ui, text, opts).response.rect)
             .drop_without_applying_deltas();
         rect
+    }
+
+    fn numbered(line_count: usize) -> Option<LineNumbers> {
+        Some(LineNumbers {
+            line_count,
+            current_line: 1,
+            color: Color32::GRAY,
+            current_color: Color32::BLACK,
+            background: Color32::WHITE,
+            border: Color32::GRAY,
+        })
+    }
+
+    #[test]
+    fn line_numbers_take_a_column_left_of_the_text() {
+        let long_lines: String = (1..=300).map(|n| format!("{n} {}\n", "word ".repeat(60))).collect();
+        for wrap in [true, false] {
+            let ctx = Context::default();
+            let mut editor = Editor::new();
+            let mut text = long_lines.clone();
+            let plain = frame(&ctx, &mut editor, &mut text, wrap, vec![]);
+            let opts = ShowOptions {
+                wrap,
+                line_numbers: numbered(301),
+                ..options(None, &[])
+            };
+            let with_numbers = frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+            let column = with_numbers.left() - plain.left();
+            assert!((30.0..80.0).contains(&column), "wrap {wrap}: {column}");
+            if wrap {
+                // The text gives up the room: it still ends at the window's edge.
+                assert_eq!(with_numbers.right(), plain.right());
+            } else {
+                // Long lines keep their length and scroll.
+                assert_eq!(with_numbers.width(), plain.width());
+            }
+            // More digits, a wider column; fewer than three take the room of three.
+            let width = |line_count: usize| {
+                let opts = ShowOptions {
+                    wrap,
+                    line_numbers: numbered(line_count),
+                    ..options(None, &[])
+                };
+                frame_with(&ctx, &mut Editor::new(), &mut text.clone(), &opts, vec![]).left()
+            };
+            assert_eq!(width(1), width(999));
+            assert!(width(1000) > width(999));
+            assert!(width(100_000) > width(1000));
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_has_one_number() {
+        let text = format!("{}\nsecond\n\nfourth\n", "word ".repeat(100));
+        let ctx = Context::default();
+        let mut galley = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let job = layout_job(&text, &options(None, &[]), 200.0);
+            galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        })
+        .drop_without_applying_deltas();
+        let galley = galley.unwrap();
+        assert!(galley.rows.len() > 8, "{}", galley.rows.len());
+        let all = visible_line_numbers(&galley, Pos2::ZERO, f32::NEG_INFINITY, f32::INFINITY);
+        // The empty line has a number, and so has the empty end after the last break.
+        assert_eq!(all.iter().map(|&(line, _)| line).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        assert!(all.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert_eq!(all[0].1, 0.0);
+        assert_eq!(all[4].1, galley.rows.last().unwrap().pos.y);
+        // Scrolled: only the lines in view, where they are on screen.
+        let moved = Pos2::new(0.0, -50.0);
+        let (second, third) = (all[1].1 - 50.0, all[2].1 - 50.0);
+        let seen = visible_line_numbers(&galley, moved, second + 1.0, third + 1.0);
+        assert_eq!(seen, [(2, second), (3, third)]);
+        // A line whose first row is above the view keeps its number (cut off).
+        let seen = visible_line_numbers(&galley, Pos2::ZERO, 1.0, 2.0);
+        assert_eq!(seen, [(1, 0.0)]);
     }
 
     /// The same once the wheel has been turned by `delta` and its smoothing has run out.
