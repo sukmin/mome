@@ -33,6 +33,11 @@ pub struct Editor {
     pub id: Id,
     /// Overwrite ("겹쳐쓰기") instead of insert mode, toggled with the Insert key.
     pub overwrite: bool,
+    /// The document is Rust code to be indented as it is typed: the Enter key leaves
+    /// the cursor where the next line of code starts. Set by the app before each frame.
+    pub rust_indent: bool,
+    /// Brackets and double quotes of Rust code are typed in pairs. Set by the app too.
+    pub rust_auto_close: bool,
     /// An IME composition (e.g. a Hangul syllable being assembled) is in progress.
     composing: bool,
     pub zoom: u32,
@@ -48,6 +53,9 @@ pub struct Editor {
     /// egui collapses the selection of an unfocused `TextEdit`, but menus, the
     /// right-click menu and the find bar still need it.
     last_selection: (usize, usize),
+    /// The pair of brackets found for a text (its galley) and cursor, as character
+    /// indices, so that it is looked for again only when one of them changes.
+    bracket_cache: Option<(Arc<Galley>, usize, Option<(usize, usize)>)>,
 }
 
 /// Undo steps kept by egui (each is a full copy of the text): fewer for big documents.
@@ -82,6 +90,8 @@ pub struct ShowOptions<'a> {
     pub syntax: Option<(Language, SyntaxColors)>,
     /// Set to number the lines in a column left of the text.
     pub line_numbers: Option<LineNumbers>,
+    /// Set to mark the bracket next to the cursor and the one it belongs with (Rust).
+    pub bracket_color: Option<Color32>,
 }
 
 /// The column of line numbers left of the text. It stays where it is while long
@@ -124,6 +134,8 @@ impl Editor {
         Self {
             id: Id::new("mome-editor"),
             overwrite: false,
+            rust_indent: false,
+            rust_auto_close: false,
             composing: false,
             zoom: 100,
             zoom_carry: 0.0,
@@ -133,6 +145,7 @@ impl Editor {
             scroll_to_cursor: false,
             reveal_cursor: false,
             last_selection: (0, 0),
+            bracket_cache: None,
         }
     }
 
@@ -318,6 +331,13 @@ impl Editor {
                 }
             }
         }
+        // Not when the cursor is about to be put elsewhere, or events to be added.
+        let typing_code = self.rust_indent || self.rust_auto_close;
+        if typing_code && has_focus && self.pending_select.is_none() && self.pending_events.is_empty() {
+            if let Some(range) = range {
+                changed |= self.type_code(ctx, text, range, was_composing);
+            }
+        }
 
         if let Some(selection) = self.pending_select.take() {
             self.store_selection(ctx, selection);
@@ -336,6 +356,255 @@ impl Editor {
             ctx.input_mut(|i| i.events.extend(events));
         }
         changed
+    }
+
+    /// Makes what is typed this frame land where Rust code belongs (see
+    /// [`crate::indent`]). `range` is the selection the frame starts with. Returns
+    /// true if `text` was modified here.
+    ///
+    /// The keys are turned into what egui types like pasted text, over the selection
+    /// and into the undo history as ever: the Enter key into a line break with its
+    /// indentation, Tab into spaces up to the next step, an opening bracket into the
+    /// pair. Only what cannot be typed is done to the text itself: the indentation
+    /// under a closing bracket typed on a blank line, and Tab over selected lines.
+    ///
+    /// Several keys can arrive in one frame (`{` and Enter typed fast), so the text
+    /// around the cursor is followed through the events. After anything this does not
+    /// follow, such as an arrow key or a click, the rest of the frame is left as it is.
+    fn type_code(&mut self, ctx: &Context, text: &mut String, range: CCursorRange, was_composing: bool) -> bool {
+        let (indent, pairs) = (self.rust_indent, self.rust_auto_close && !self.overwrite);
+        let plain = egui::Modifiers::NONE;
+        // As egui decides that a key is the one for a new line.
+        let is_enter = |event: &Event| {
+            matches!(event, Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                if modifiers.matches_logically(plain))
+        };
+        // Tab, and with `true` Shift+Tab.
+        let tab = |event: &Event| match event {
+            Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if !modifiers.any() => Some(false),
+            Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if modifiers.shift_only() => Some(true),
+            _ => None,
+        };
+        let is_backspace = |event: &Event| {
+            matches!(event, Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. } if !modifiers.any())
+        };
+        let one_char = |event: &Event| match event {
+            Event::Text(typed) => Some(typed.chars().next()?).filter(|c| c.len_utf8() == typed.len()),
+            _ => None,
+        };
+        // A key the text area itself acts on, unlike the key of a character.
+        let acts = |key: egui::Key, modifiers: &egui::Modifiers| {
+            use egui::Key::*;
+            let moves = matches!(
+                key,
+                ArrowLeft | ArrowRight | ArrowUp | ArrowDown | Home | End | PageUp | PageDown | Delete | Backspace | Enter | Tab | Escape | Insert
+            );
+            moves || modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.mac_cmd
+        };
+        let wanted = |event: &Event| {
+            (indent && (is_enter(event) || tab(event).is_some() || is_backspace(event)))
+                || (pairs && is_backspace(event))
+                || one_char(event).is_some_and(|c| match c {
+                    '}' | ')' | ']' => true,
+                    '{' | '(' | '[' | '"' => pairs,
+                    _ => false,
+                })
+        };
+        if !ctx.input(|i| i.events.iter().any(wanted)) {
+            return false;
+        }
+        let key = |key: egui::Key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: plain,
+        };
+        let [lo, hi] = range.sorted_cursors();
+        let (lo, hi) = (byte_index(text, lo.index.0), byte_index(text, hi.index.0));
+        // The text up to the cursor as the events so far leave it, and what follows the
+        // cursor: `ahead` typed there by this, then `rest`. While composing, the
+        // selection is the syllable being assembled.
+        let mut before = text[..lo].to_owned();
+        let mut ahead = String::new();
+        let mut rest = &text[hi..];
+        let mut composing = was_composing;
+        // Text is selected, which the next thing typed replaces.
+        let mut selected = lo != hi && !was_composing;
+        // Nothing has been typed yet: only then can the text be changed here.
+        let mut untouched = true;
+        let mut reindent: Option<(usize, String)> = None;
+        // Tab or Shift+Tab over lines: each time the key came, in or out.
+        let mut shifts: Vec<bool> = Vec::new();
+        ctx.input_mut(|i| {
+            let mut followed = true;
+            let mut shifting = false;
+            for event in std::mem::take(&mut i.events) {
+                if shifting {
+                    // The key again (held down in a slow frame) moves the lines again;
+                    // left to egui it would type over the selection.
+                    // Until something else is typed or pressed: the pointer moving, or
+                    // Shift going down, in between changes nothing.
+                    match (tab(&event), &event) {
+                        (Some(out), _) => {
+                            shifts.push(out);
+                            continue;
+                        }
+                        (
+                            None,
+                            Event::Text(_)
+                            | Event::Paste(_)
+                            | Event::Cut
+                            | Event::Ime(_)
+                            | Event::Key { pressed: true, .. }
+                            | Event::PointerButton { pressed: true, .. },
+                        ) => shifting = false,
+                        _ => {}
+                    }
+                }
+                if !followed {
+                    i.events.push(event);
+                    continue;
+                }
+                let next = ahead.chars().next().or_else(|| rest.chars().next());
+                if indent && is_enter(&event) && !composing {
+                    let (typed, back) = crate::indent::line_break(&before, next);
+                    let after_cursor: usize = typed.chars().rev().take(back).map(char::len_utf8).sum();
+                    let (stays, moves) = typed.split_at(typed.len() - after_cursor);
+                    before.push_str(stays);
+                    ahead.insert_str(0, moves);
+                    (untouched, selected) = (false, false);
+                    i.events.push(Event::Paste(typed));
+                    // Back to the empty line between the brackets.
+                    i.events.extend((0..back).map(|_| key(egui::Key::ArrowLeft)));
+                    continue;
+                }
+                if let (true, Some(out), false) = (indent, tab(&event), composing) {
+                    if untouched && (out || selected) {
+                        // The lines themselves move: done to the text below.
+                        shifts.push(out);
+                        shifting = true;
+                        followed = false;
+                    } else if !out && !selected {
+                        let spaces = crate::indent::tab(&before);
+                        before.push_str(spaces);
+                        untouched = false;
+                        i.events.push(Event::Paste(spaces.to_owned()));
+                    } else {
+                        followed = false;
+                        i.events.push(event);
+                    }
+                    continue;
+                }
+                if is_backspace(&event) && !composing && !selected && !before.is_empty() {
+                    if pairs && crate::indent::is_empty_pair(&before, next) {
+                        before.pop();
+                        match ahead.is_empty() {
+                            true => rest = &rest[next.map_or(0, char::len_utf8)..],
+                            false => drop(ahead.remove(0)),
+                        }
+                        i.events.extend([key(egui::Key::Backspace), key(egui::Key::Delete)]);
+                    } else {
+                        let count = if indent { crate::indent::backspace(&before) } else { 1 };
+                        before.truncate(before.len() - before.chars().rev().take(count).map(char::len_utf8).sum::<usize>());
+                        i.events.extend((0..count).map(|_| key(egui::Key::Backspace)));
+                    }
+                    untouched = false;
+                    continue;
+                }
+                match &event {
+                    Event::Text(typed) if !composing && typed != "\n" && typed != "\r" => {
+                        let c = one_char(&event);
+                        let close = c.filter(|c| matches!(c, '}' | ')' | ']'));
+                        if let (true, true, false, Some(close)) = (indent, untouched, selected, close) {
+                            let start = before.rfind('\n').map_or(0, |at| at + 1);
+                            let blank = before[start..].chars().all(|c| c == ' ' || c == '\t');
+                            let indent = crate::indent::closing_indent(&before, close).map(str::to_owned);
+                            if let Some(indent) = indent.filter(|indent| blank && *indent != before[start..]) {
+                                before.replace_range(start.., &indent);
+                                reindent = Some((start, indent));
+                            }
+                        }
+                        let becomes = match c {
+                            Some(c) if pairs && !selected => match crate::indent::typed(&before, c, next) {
+                                // A bracket still open wants this one: added, not stepped over.
+                                crate::indent::Typed::Over
+                                    if c != '"' && crate::indent::closer_is_missing(&before, &format!("{ahead}{rest}"), c) =>
+                                {
+                                    crate::indent::Typed::Plain
+                                }
+                                other => other,
+                            },
+                            _ => crate::indent::Typed::Plain,
+                        };
+                        before.push_str(typed);
+                        (untouched, selected) = (false, false);
+                        match becomes {
+                            crate::indent::Typed::Plain => {}
+                            crate::indent::Typed::Pair(closing) => {
+                                ahead.insert(0, closing);
+                                i.events.push(Event::Paste(format!("{typed}{closing}")));
+                                i.events.push(key(egui::Key::ArrowLeft));
+                                continue;
+                            }
+                            crate::indent::Typed::Over => {
+                                match ahead.is_empty() {
+                                    true => rest = &rest[next.map_or(0, char::len_utf8)..],
+                                    false => drop(ahead.remove(0)),
+                                }
+                                i.events.push(key(egui::Key::ArrowRight));
+                                continue;
+                            }
+                        }
+                    }
+                    Event::Ime(ImeEvent::Preedit { text: preedit, .. }) => {
+                        composing = !preedit.is_empty();
+                        (untouched, selected) = (false, false);
+                    }
+                    Event::Ime(ImeEvent::Commit(committed)) => {
+                        before.push_str(committed);
+                        composing = false;
+                        (untouched, selected) = (false, false);
+                    }
+                    // The key of a character does nothing itself: its text follows it.
+                    Event::Key { key, pressed: true, modifiers, .. } if acts(*key, modifiers) => followed = false,
+                    Event::Paste(_) | Event::Cut | Event::PointerButton { pressed: true, .. } => followed = false,
+                    _ => {}
+                }
+                i.events.push(event);
+            }
+        });
+        if !shifts.is_empty() {
+            let ends = (range.secondary.index.0, range.primary.index.0);
+            let mut selection = (byte_index(text, ends.0), byte_index(text, ends.1));
+            let mut shifted: Option<String> = None;
+            for out in shifts {
+                let moved = crate::indent::shift_lines(shifted.as_deref().unwrap_or(text.as_str()), selection, out);
+                if let Some((new, ends)) = moved {
+                    (shifted, selection) = (Some(new), ends);
+                }
+            }
+            let Some(shifted) = shifted.filter(|shifted| shifted != text) else {
+                return false;
+            };
+            let (anchor, cursor) = selection;
+            let chars = |byte: usize| shifted[..byte].chars().count();
+            let selection = (chars(anchor), chars(cursor));
+            self.apply_edit(ctx, text, shifted, selection);
+            // Seen, but not brought to the middle of the view.
+            self.scroll_to_cursor = false;
+            self.reveal_cursor = true;
+            return true;
+        }
+        let Some((start, indent)) = reindent else {
+            return false;
+        };
+        // The blank part of the line up to the cursor gives way to the indentation.
+        let cursor = text[..start].chars().count() + indent.chars().count();
+        text.replace_range(start..lo, &indent);
+        self.store_selection(ctx, (cursor, cursor));
+        self.last_selection = (cursor, cursor);
+        true
     }
 
     pub fn show(&mut self, ui: &mut Ui, text: &mut String, opts: &ShowOptions) -> ShowOutput {
@@ -451,6 +720,24 @@ impl Editor {
             paint_line_numbers(ui, &output.galley, output.galley_pos, column.rect, rows, numbers, &opts.font);
         }
 
+        if let Some(color) = opts.bracket_color {
+            if let Some((open, close)) = self.bracket_pair(&ctx, text, &output.galley) {
+                let painter = ui.painter_at(area.inner_rect);
+                for at in [open, close] {
+                    let cursor = output.galley.pos_from_cursor(CCursor::new(at));
+                    // As wide as the bracket: up to where the next character starts.
+                    let after = output.galley.pos_from_cursor(CCursor::new(at + 1));
+                    let width = if after.top() == cursor.top() && after.left() > cursor.left() {
+                        after.left() - cursor.left()
+                    } else {
+                        ui.fonts_mut(|f| f.glyph_width(&opts.font, '('))
+                    };
+                    let min = output.galley_pos + cursor.left_top().to_vec2();
+                    let rect = Rect::from_min_size(min, Vec2::new(width, cursor.height()));
+                    painter.rect(rect, 2.0, color.gamma_multiply(0.18), Stroke::new(1.0, color), StrokeKind::Inside);
+                }
+            }
+        }
         let response = output.response.response;
         let right_click = response.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
@@ -471,6 +758,27 @@ impl Editor {
             changed: response.changed(),
             response,
         }
+    }
+
+    /// The bracket next to the text cursor and its other half, as character indices:
+    /// while the text has the keyboard and nothing is selected.
+    fn bracket_pair(&mut self, ctx: &Context, text: &str, galley: &Arc<Galley>) -> Option<(usize, usize)> {
+        if !ctx.memory(|m| m.has_focus(self.id)) {
+            return None;
+        }
+        let (anchor, cursor) = self.stored_selection(ctx)?;
+        if anchor != cursor {
+            return None;
+        }
+        if let Some((cached, at, pair)) = &self.bracket_cache {
+            if Arc::ptr_eq(cached, galley) && *at == cursor {
+                return *pair;
+            }
+        }
+        let chars = |byte: usize| text[..byte].chars().count();
+        let pair = crate::indent::matching_brackets(text, byte_index(text, cursor)).map(|(a, b)| (chars(a), chars(b)));
+        self.bracket_cache = Some((galley.clone(), cursor, pair));
+        pair
     }
 
     /// The mouse on the line numbers: a press puts the cursor at the start of that
@@ -822,6 +1130,7 @@ mod tests {
             mark_color: Color32::BLACK,
             syntax: dockerfile.map(|colors| (Language::Dockerfile, colors)),
             line_numbers: None,
+            bracket_color: None,
         }
     }
 
@@ -1027,6 +1336,301 @@ mod tests {
         // A line whose first row is above the view keeps its number (cut off).
         let seen = visible_line_numbers(&galley, Pos2::ZERO, 1.0, 2.0);
         assert_eq!(seen, [(1, 0.0)]);
+    }
+
+    /// Rust code being typed: `text` with the cursor where its `|` is (a second `|`
+    /// ends a selection), each of `frames` the input events of one frame. Returns the
+    /// text with a `|` at the cursor.
+    fn typing(indent: bool, text: &str, frames: Vec<Vec<Event>>) -> String {
+        typing_with(indent, false, text, frames)
+    }
+
+    /// The same with brackets typed in pairs or not. A selection left at the end
+    /// comes back between `[` and `]` (`]` first if the cursor is at its start).
+    fn typing_with(indent: bool, pairs: bool, text: &str, frames: Vec<Vec<Event>>) -> String {
+        let mut marks = text.match_indices('|').map(|(at, _)| at);
+        let from = marks.next().unwrap();
+        let to = marks.next().map_or(from, |at| at - 1);
+        let mut text = text.replace('|', "");
+        let chars = |byte: usize| text[..byte].chars().count();
+        let selection = (chars(from), chars(to));
+
+        let ctx = Context::default();
+        let mut editor = Editor::new();
+        editor.rust_indent = indent;
+        editor.rust_auto_close = pairs;
+        let opts = options(None, &[]);
+        let run = |editor: &mut Editor, text: &mut String, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                editor.before_frame(ui.ctx(), text);
+                editor.show(ui, text, &opts);
+            })
+            .drop_without_applying_deltas();
+        };
+        editor.select(selection.0, selection.1);
+        run(&mut editor, &mut text, vec![]);
+        run(&mut editor, &mut text, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(editor.id)));
+        assert_eq!(editor.selection(&ctx), selection);
+        for events in frames {
+            run(&mut editor, &mut text, events);
+        }
+        run(&mut editor, &mut text, vec![]);
+        let (anchor, cursor) = editor.selection(&ctx);
+        if anchor != cursor {
+            let (low, high) = if anchor < cursor { ('[', ']') } else { (']', '[') };
+            text.insert(byte_index(&text, anchor.max(cursor)), high);
+            text.insert(byte_index(&text, anchor.min(cursor)), low);
+            return text;
+        }
+        text.insert(byte_index(&text, cursor), '|');
+        text
+    }
+
+    fn enter() -> Vec<Event> {
+        key(egui::Key::Enter)
+    }
+
+    /// A character typed as the keyboard sends it (egui-winit): the key goes down,
+    /// then comes its text, then the key goes up.
+    fn typed(text: &str) -> Vec<Event> {
+        use egui::Key;
+        let (key, shift) = match text {
+            "(" => (Key::Num9, true),
+            ")" => (Key::Num0, true),
+            "{" => (Key::OpenBracket, true),
+            "}" => (Key::CloseBracket, true),
+            "[" => (Key::OpenBracket, false),
+            "]" => (Key::CloseBracket, false),
+            "\"" => (Key::Quote, true),
+            "'" => (Key::Quote, false),
+            ";" => (Key::Semicolon, false),
+            " " => (Key::Space, false),
+            _ => (Key::A, false),
+        };
+        let key = |pressed: bool| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+        };
+        vec![key(true), Event::Text(text.to_owned()), key(false)]
+    }
+
+    #[test]
+    fn enter_indents_rust_code() {
+        assert_eq!(typing(true, "fn main() {|", vec![enter()]), "fn main() {\n    |");
+        assert_eq!(typing(true, "    let a = 1;|", vec![enter()]), "    let a = 1;\n    |");
+        assert_eq!(typing(true, "    let 값 = 1;|\n}", vec![enter(), typed("x")]), "    let 값 = 1;\n    x|\n}");
+        // Twice: the second line break goes by the first.
+        assert_eq!(typing(true, "    if a {|", vec![enter(), enter()]), "    if a {\n        \n        |");
+        // Not for other documents.
+        assert_eq!(typing(false, "fn main() {|", vec![enter()]), "fn main() {\n|");
+        assert_eq!(typing(false, "    a|", vec![enter()]), "    a\n|");
+    }
+
+    #[test]
+    fn enter_between_brackets_opens_them_up() {
+        assert_eq!(typing(true, "fn main() {|}", vec![enter()]), "fn main() {\n    |\n}");
+        assert_eq!(typing(true, "    f(|);", vec![enter(), typed("가")]), "    f(\n        가|\n    );");
+        assert_eq!(typing(true, "\tif a {|}", vec![enter()]), "\tif a {\n\t\t|\n\t}");
+        assert_eq!(typing(false, "fn main() {|}", vec![enter()]), "fn main() {\n|}");
+    }
+
+    #[test]
+    fn enter_replaces_the_selection() {
+        assert_eq!(typing(true, "    a = 1;| junk|", vec![enter()]), "    a = 1;\n    |");
+        assert_eq!(typing(true, "    f(|a, b|)", vec![enter()]), "    f(\n        |\n    )");
+    }
+
+    #[test]
+    fn a_closing_bracket_on_a_blank_line_goes_under_its_line() {
+        assert_eq!(typing(true, "fn main() {\n    a();\n    |", vec![typed("}")]), "fn main() {\n    a();\n}|");
+        assert_eq!(
+            typing(true, "    f(\n        가,\n        |", vec![typed(")"), typed(";")]),
+            "    f(\n        가,\n    );|"
+        );
+        assert_eq!(typing(true, "  m! {\n|", vec![typed("}")]), "  m! {\n  }|");
+        // The whole of what is typed after an opening bracket.
+        assert_eq!(
+            typing(true, "fn main() {|", vec![enter(), typed("a();"), enter(), typed("}")]),
+            "fn main() {\n    a();\n}|"
+        );
+        // Not after code on the line, not without a bracket to close, not elsewhere.
+        assert_eq!(typing(true, "fn main() {\n    a(|", vec![typed(")")]), "fn main() {\n    a()|");
+        assert_eq!(typing(true, "fn main() {\n}\n    |", vec![typed("}")]), "fn main() {\n}\n    }|");
+        assert_eq!(typing(false, "fn main() {\n    |", vec![typed("}")]), "fn main() {\n    }|");
+    }
+
+    #[test]
+    fn the_bracket_at_the_cursor_is_paired() {
+        let mut text = "fn 가(b: [u8; 2]) {}".to_owned();
+        let ctx = Context::default();
+        let mut editor = Editor::new();
+        let opts = ShowOptions {
+            bracket_color: Some(Color32::BLUE),
+            ..options(None, &[])
+        };
+        let mut pair_at = |cursor: usize, to: usize| {
+            ctx.memory_mut(|m| m.request_focus(editor.id));
+            editor.store_selection(&ctx, (cursor, to));
+            editor.bracket_cache = None;
+            frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+            frame_with(&ctx, &mut editor, &mut text, &opts, vec![]);
+            // What the frame looked up to paint.
+            editor.bracket_cache.as_ref().and_then(|(_, _, pair)| *pair)
+        };
+        // Character indices, with the Hangul name before them.
+        assert_eq!(pair_at(5, 5), Some((4, 15)));
+        assert_eq!(pair_at(16, 16), Some((4, 15)));
+        assert_eq!(pair_at(9, 9), Some((8, 14)));
+        assert_eq!(pair_at(3, 3), None);
+        // Not with a selection.
+        assert_eq!(pair_at(5, 7), None);
+    }
+
+    fn tab(shift: bool) -> Vec<Event> {
+        vec![Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+        }]
+    }
+
+    #[test]
+    fn tab_and_backspace_go_by_steps_of_indentation() {
+        assert_eq!(typing(true, "fn a() {\n|", vec![tab(false)]), "fn a() {\n    |");
+        assert_eq!(typing(true, "    ab|c", vec![tab(false)]), "    ab  |c");
+        assert_eq!(typing(true, "\ta|", vec![tab(false)]), "\ta\t|");
+        assert_eq!(typing(true, "|", vec![tab(false), tab(false), typed("x")]), "        x|");
+        let backspace = || key(egui::Key::Backspace);
+        assert_eq!(typing(true, "        |x", vec![backspace()]), "    |x");
+        assert_eq!(typing(true, "      |x", vec![backspace(), backspace()]), "|x");
+        assert_eq!(typing(true, "    ab|", vec![backspace()]), "    a|");
+        assert_eq!(typing(true, "a\n|b", vec![backspace()]), "a|b");
+        // A selection is deleted as ever.
+        assert_eq!(typing(true, "|        |x", vec![backspace()]), "|x");
+        // Other documents: a tab character, one space.
+        assert_eq!(typing(false, "a|", vec![tab(false)]), "a\t|");
+        assert_eq!(typing(false, "        |x", vec![backspace()]), "       |x");
+    }
+
+    #[test]
+    fn tab_moves_the_selected_lines() {
+        let text = "fn a() {\n|b();\nc();\n|}";
+        assert_eq!(typing(true, text, vec![tab(false)]), "fn a() {\n[    b();\n    c();\n]}");
+        assert_eq!(
+            typing(true, text, vec![tab(false), tab(false), tab(true)]),
+            "fn a() {\n[    b();\n    c();\n]}"
+        );
+        assert_eq!(typing(true, "    a|b|c", vec![tab(false)]), "        a[b]c");
+        assert_eq!(typing(true, "        a|bc\n", vec![tab(true)]), "    a|bc\n");
+        assert_eq!(typing(true, "a|bc", vec![tab(true)]), "a|bc");
+        // What is typed next replaces the selection, as before.
+        assert_eq!(typing(true, "|a\nb|", vec![tab(false), typed("x")]), "x|");
+        // The key held down in a slow frame: the lines move again, and are not typed over.
+        let twice = |shift: bool| vec![[tab(shift), tab(shift)].concat()];
+        assert_eq!(typing(true, "|a\nb|", twice(false)), "[        a\n        b]");
+        assert_eq!(typing(true, "|        a\n        b|", twice(true)), "[a\nb]");
+        assert_eq!(typing(true, "|    a\n    b|", twice(true)), "[a\nb]");
+        let there_and_back = vec![[tab(false), tab(true)].concat()];
+        assert_eq!(typing(true, "|a\nb|", there_and_back), "[a\nb]");
+        // With the pointer moving, or Shift going down, in between.
+        let moved = vec![[tab(false), vec![Event::PointerMoved(Pos2::new(50.0, 50.0))], tab(false)].concat()];
+        assert_eq!(typing(true, "|a\nb|", moved), "[        a\n        b]");
+        let shift_down = vec![Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let back = vec![[tab(false), shift_down, tab(true)].concat()];
+        assert_eq!(typing(true, "|    a\n    b|", back), "[    a\n    b]");
+    }
+
+    #[test]
+    fn brackets_are_typed_in_pairs() {
+        let rust = |text: &str, frames: Vec<Vec<Event>>| typing_with(true, true, text, frames);
+        assert_eq!(rust("fn main|", vec![typed("("), typed(")"), typed(" "), typed("{")]), "fn main() {|}");
+        assert_eq!(
+            rust("fn main() |", vec![typed("{"), enter(), typed("a"), typed("("), typed("\"")]),
+            "fn main() {\n    a(\"|\")\n}"
+        );
+        assert_eq!(
+            rust("    a(|)", vec![typed("\""), typed("가"), typed("\""), typed(")"), typed(";")]),
+            "    a(\"가\");|"
+        );
+        // Backspace takes an empty pair, and only that.
+        let backspace = || key(egui::Key::Backspace);
+        assert_eq!(rust("a|", vec![typed("["), backspace()]), "a|");
+        assert_eq!(rust("a(|)", vec![backspace()]), "a|");
+        assert_eq!(rust("a(b|)", vec![backspace()]), "a(|)");
+        assert_eq!(rust("a(|]", vec![backspace()]), "a|]");
+        // In front of text, in a comment, over a selection: only what is typed.
+        assert_eq!(rust("a|b", vec![typed("(")]), "a(|b");
+        assert_eq!(rust("// a|", vec![typed("(")]), "// a(|");
+        assert_eq!(rust("a |b| c", vec![typed("(")]), "a (| c");
+        // Keys of one frame.
+        let both = [typed("("), typed(")"), typed(";")].concat();
+        assert_eq!(rust("    a|", vec![both]), "    a();|");
+        // The bracket of a character stands alone.
+        assert_eq!(rust("let c = |", vec![typed("'"), typed("("), typed("'")]), "let c = '('|");
+        // A closing bracket that is missing is added; then the two are stepped over.
+        assert_eq!(rust("f(g(x|)", vec![typed(")")]), "f(g(x)|)");
+        assert_eq!(rust("f(g(x|)", vec![typed(")"), typed(")"), typed(";")]), "f(g(x));|");
+        assert_eq!(rust("f(g(x|))", vec![typed(")"), typed(")"), typed(";")]), "f(g(x));|");
+        // Without the keys' own events, as text alone arrives from elsewhere.
+        assert_eq!(rust("a|", vec![vec![Event::Text("(".to_owned())]]), "a(|)");
+        // After a key that moves the cursor the rest of the frame is egui's.
+        let moved = [key(egui::Key::Home), typed("(")].concat();
+        assert_eq!(rust("a b|", vec![moved]), "(|a b");
+        // Switched off, and in overwrite mode.
+        assert_eq!(typing_with(true, false, "a|", vec![typed("(")]), "a(|");
+        assert_eq!(typing_with(false, true, "a|", vec![typed("("), enter()]), "a(\n|)");
+    }
+
+    /// A slow frame can bring several keys at once.
+    #[test]
+    fn keys_of_one_frame_are_indented_in_their_order() {
+        let both = |first: &str| [typed(first), enter()].concat();
+        assert_eq!(typing(true, "fn main() |", vec![both("{")]), "fn main() {\n    |");
+        assert_eq!(typing(true, "    a(|", vec![both(")")]), "    a()\n    |");
+        let block = [typed("{"), enter(), typed("a();"), enter(), typed("}")].concat();
+        // The bracket keeps the indentation it was typed at: the text of the frame's
+        // start is not what it stands in any more.
+        assert_eq!(typing(true, "fn f() |", vec![block]), "fn f() {\n    a();\n    }|");
+        // After a key that moves the cursor, the rest of the frame is as egui has it.
+        let moved = [key(egui::Key::Home), enter()].concat();
+        assert_eq!(typing(true, "    if a {|", vec![moved]), "\n|    if a {");
+    }
+
+    #[test]
+    fn enter_ends_a_hangul_syllable_first() {
+        let preedit = |text: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: text.to_owned(),
+                active_range_chars: None,
+            })
+        };
+        let commit = vec![preedit(""), Event::Ime(ImeEvent::Commit("한".to_owned()))];
+        // Committed and broken in one frame, as the Korean IME does on Enter.
+        let frames = vec![vec![preedit("하")], vec![preedit("한")], [commit.clone(), enter()].concat()];
+        assert_eq!(typing(true, "    // {|", frames), "    // {한\n    |");
+        let frames = vec![vec![preedit("한")], [commit, enter()].concat()];
+        assert_eq!(typing(true, "    let s = [|", frames), "    let s = [한\n    |");
+        // Still composing: the key is the IME's.
+        let frames = vec![vec![preedit("한")], enter()];
+        assert!(typing(true, "    if a {|", frames).starts_with("    if a {"));
     }
 
     /// A focused text area with line numbers and the cursor at the start, in a 400×300

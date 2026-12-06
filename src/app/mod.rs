@@ -1,5 +1,6 @@
 //! The mome application: state, frame loop and document operations.
 
+mod check;
 mod commands;
 mod dialogs;
 mod editor;
@@ -60,6 +61,8 @@ pub struct Launch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum After {
     Open(Option<PathBuf>),
+    /// A file, and the one-based line and column to go to in it.
+    OpenAt(PathBuf, usize, usize),
     Reopen(Encoding),
     Exit,
 }
@@ -94,11 +97,16 @@ pub struct MomeApp {
     find: FindBar,
     /// 보이지 않는 문자 찾기 (the bar, and the markers in the text).
     invisible: InvisibleState,
+    /// Rust 검사 (`cargo check` and its results).
+    check: check::CheckState,
     /// 읽기 모드 (Markdown and canvas reader).
     viewer: Viewer,
     dialog: Option<Dialog>,
     /// Dialogs waiting for the open one to close.
     dialog_queue: VecDeque<Dialog>,
+    /// Debug builds only (`MOME_TEST_TYPE`): keys still to be typed into the text.
+    #[cfg(debug_assertions)]
+    test_keys: VecDeque<Vec<egui::Event>>,
     /// Commands from menus, shortcuts and buttons, run at the end of the frame.
     pending_cmds: Vec<Cmd>,
     /// `None` once `on_exit` has waited for it to finish.
@@ -170,9 +178,12 @@ impl MomeApp {
             editor: Editor::new(),
             find: FindBar::default(),
             invisible: InvisibleState::default(),
+            check: check::CheckState::default(),
             viewer: Viewer::default(),
             dialog: None,
             dialog_queue: VecDeque::new(),
+            #[cfg(debug_assertions)]
+            test_keys: VecDeque::new(),
             pending_cmds: Vec::new(),
             history: Some(history),
             history_rx,
@@ -257,6 +268,7 @@ impl MomeApp {
                     "Replace" => Cmd::Replace,
                     "FindNext" => Cmd::FindNext,
                     "GoTo" => Cmd::GoTo,
+                    "Outline" => Cmd::Outline,
                     "Shortcuts" => Cmd::Shortcuts,
                     "About" => Cmd::About,
                     "New" => Cmd::New,
@@ -268,6 +280,9 @@ impl MomeApp {
                     "FormatRust" => Cmd::FormatRust,
                     "Save" => Cmd::Save,
                     "ToggleLineNumbers" => Cmd::ToggleLineNumbers,
+                    "ToggleRustAutoIndent" => Cmd::ToggleRustAutoIndent,
+                    "ToggleRustAutoClose" => Cmd::ToggleRustAutoClose,
+                    "CargoCheck" => Cmd::CargoCheck,
                     "ToggleWrap" => Cmd::ToggleWrap,
                     "Reformat" => Cmd::Reformat,
                     "FindInvisible" => Cmd::FindInvisible,
@@ -277,6 +292,27 @@ impl MomeApp {
                     _ => continue,
                 };
                 self.pending_cmds.push(cmd);
+            }
+        }
+        // MOME_TEST_TYPE=fn f() {\na(); types that into the text once it has the keyboard,
+        // a key a frame; `\n` (a backslash and an n) is the Enter key. As from the keyboard,
+        // the text of a character comes after the event of its key going down.
+        if let Ok(keys) = std::env::var("MOME_TEST_TYPE") {
+            // 이 창이 띄우는 창이 물려받아 같은 글자를 또 입력하지 않게 지운다.
+            std::env::remove_var("MOME_TEST_TYPE");
+            let down = |key: egui::Key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for (n, part) in keys.split("\\n").enumerate() {
+                if n > 0 {
+                    self.test_keys.push_back(vec![down(egui::Key::Enter)]);
+                }
+                let typed = |c: char| vec![down(egui::Key::A), egui::Event::Text(c.to_string())];
+                self.test_keys.extend(part.chars().map(typed));
             }
         }
         // MOME_TEST_FIND=query|||replacement|||flags fills in the find bar.
@@ -430,12 +466,16 @@ impl MomeApp {
     fn pick_open_path(&mut self, frame: &eframe::Frame) -> Option<PathBuf> {
         let mut dialog = rfd::FileDialog::new()
             .set_title("열기")
-            .add_filter("텍스트 파일 (*.txt, *.md, *.json, *.canvas, *.rs)", &["txt", "md", "json", "canvas", "rs"])
+            .add_filter(
+                "텍스트 파일 (*.txt, *.md, *.json, *.canvas, *.rs, *.toml)",
+                &["txt", "md", "json", "canvas", "rs", "toml"],
+            )
             .add_filter("텍스트 문서 (*.txt)", &["txt"])
             .add_filter("Markdown (*.md)", &["md"])
             .add_filter("JSON (*.json)", &["json"])
             .add_filter("옵시디언 캔버스 (*.canvas)", &["canvas"])
             .add_filter("Rust (*.rs)", &["rs"])
+            .add_filter("TOML (*.toml)", &["toml"])
             .add_filter("모든 파일 (*.*)", &["*"])
             .set_parent(frame);
         if let Some(dir) = self.doc.path.as_deref().and_then(Path::parent) {
@@ -465,12 +505,13 @@ impl MomeApp {
     }
 
     fn pick_save_path(&self, frame: &eframe::Frame, title: &str) -> Option<PathBuf> {
-        const TYPES: [(&str, &str); 5] = [
+        const TYPES: [(&str, &str); 6] = [
             ("텍스트 문서 (*.txt)", "txt"),
             ("Markdown (*.md)", "md"),
             ("JSON (*.json)", "json"),
             ("옵시디언 캔버스 (*.canvas)", "canvas"),
             ("Rust (*.rs)", "rs"),
+            ("TOML (*.toml)", "toml"),
         ];
         // The current file's type comes first, so the dialog does not offer to add ".txt".
         let ext = self.doc.path.as_deref().and_then(Path::extension).map(|e| e.to_string_lossy().to_lowercase());
@@ -594,6 +635,11 @@ impl MomeApp {
         match after {
             After::Open(Some(path)) => {
                 self.open_path(ctx, &path, None);
+            }
+            After::OpenAt(path, line, column) => {
+                if self.open_path(ctx, &path, None) {
+                    self.go_to_place(line, column);
+                }
             }
             After::Open(None) => match frame {
                 Some(frame) => {
@@ -1006,6 +1052,7 @@ impl MomeApp {
                         background: p.editor_bg,
                         border: p.border,
                     }),
+                    bracket_color: (self.language() == Some(Language::Rust)).then_some(p.accent),
                 };
                 let output = self.editor.show(ui, &mut self.doc.text, &opts);
                 if output.changed {
@@ -1048,6 +1095,7 @@ impl eframe::App for MomeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_history();
         self.poll_update(ctx);
+        self.poll_check();
         self.handle_close_request(ctx);
         // Minimized or hidden windows get logic-only passes whose input is replayed
         // later; only time-based work is safe then.
@@ -1059,6 +1107,16 @@ impl eframe::App for MomeApp {
             self.check_external_change(ctx);
             if self.dialog.is_none() {
                 self.handle_shortcuts(ctx);
+                #[cfg(debug_assertions)]
+                if ctx.memory(|m| m.has_focus(self.editor.id)) {
+                    if let Some(keys) = self.test_keys.pop_front() {
+                        ctx.input_mut(|i| i.events.extend(keys));
+                        ctx.request_repaint();
+                    }
+                }
+                let rust = self.language() == Some(Language::Rust);
+                self.editor.rust_indent = rust && self.settings.rust_auto_indent;
+                self.editor.rust_auto_close = rust && self.settings.rust_auto_close;
                 if self.reading().is_none() && self.editor.before_frame(ctx, &mut self.doc.text) {
                     self.on_text_changed();
                 }
@@ -1086,6 +1144,7 @@ impl eframe::App for MomeApp {
         if self.settings.show_status_bar {
             self.status_bar(ui);
         }
+        let check_result = if self.check.open { self.check_panel(ui) } else { None };
         match self.reading() {
             Some(kind) => self.reader_panel(ui, kind),
             None => self.editor_panel(ui),
@@ -1094,6 +1153,9 @@ impl eframe::App for MomeApp {
         self.paint_drop_hint(&ctx);
 
         self.run_pending_cmds(&ctx, frame);
+        if let Some(n) = check_result {
+            self.go_to_check_result(&ctx, frame, n);
+        }
         self.update_title(&ctx);
     }
 

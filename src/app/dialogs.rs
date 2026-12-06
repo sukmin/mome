@@ -24,6 +24,7 @@ use crate::document::DiskStamp;
 use crate::encoding::Encoding;
 use crate::fonts::{self, SystemFont, PREVIEW_FAMILY};
 use crate::history::{self, RevisionKind};
+use crate::outline::Item;
 use crate::paths;
 use crate::session::{self, SessionRecord};
 use crate::settings::{self, FontChoice, Settings};
@@ -34,6 +35,7 @@ use crate::APP_VERSION;
 pub enum Dialog {
     SavePrompt { after: After },
     GoTo(GoToForm),
+    Outline(OutlineForm),
     Settings(SettingsForm),
     History(Box<HistoryBrowser>),
     Font(Box<FontPicker>),
@@ -64,6 +66,30 @@ impl GoToForm {
             max,
             error: None,
             focus: true,
+        }
+    }
+}
+
+/// 편집 > 이 파일의 목록: the items of a Rust file, to jump to.
+pub struct OutlineForm {
+    items: Vec<Item>,
+    filter: String,
+    /// Index into the items that pass the filter.
+    selected: usize,
+    /// First frame: focus the filter and bring the selected item into view.
+    start: bool,
+}
+
+impl OutlineForm {
+    /// `line` is where the cursor is: the item it is in (the last one that starts at
+    /// or above it) is selected to begin with.
+    pub fn new(items: Vec<Item>, line: usize) -> Self {
+        let selected = items.iter().rposition(|item| item.line <= line).unwrap_or(0);
+        Self {
+            items,
+            filter: String::new(),
+            selected,
+            start: true,
         }
     }
 }
@@ -141,6 +167,8 @@ enum Outcome {
     Save(After),
     DontSave(After),
     GoToLine(usize),
+    /// To a character of the text.
+    GoToChar(usize),
     ApplySettings,
     BrowseFolder,
     Restore,
@@ -235,6 +263,7 @@ impl MomeApp {
         let outcome = match &mut dialog {
             Dialog::SavePrompt { after } => self.save_prompt_ui(ctx, after),
             Dialog::GoTo(form) => self.goto_ui(ctx, form),
+            Dialog::Outline(form) => self.outline_ui(ctx, form),
             Dialog::Settings(form) => self.settings_ui(ctx, form),
             Dialog::History(browser) => self.history_ui(ctx, browser),
             Dialog::Font(picker) => self.font_ui(ctx, picker),
@@ -304,6 +333,81 @@ impl MomeApp {
                     }
                 }
                 None
+            })
+        });
+        answer(choice, dismissed, Outcome::Close)
+    }
+
+    fn outline_ui(&self, ctx: &Context, form: &mut OutlineForm) -> Outcome {
+        let p = self.palette();
+        let enter = enter_pressed(ctx);
+        // The arrows move through the list while the filter keeps the keyboard.
+        let (up, down) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            )
+        });
+        let list_height = (ctx.content_rect().height() - 230.0).max(120.0);
+        let (choice, dismissed) = modal(ctx, "dlg-outline", 480.0, "이 파일의 목록", |ui| {
+            let field = ui.add(
+                TextEdit::singleline(&mut form.filter)
+                    .hint_text("이름의 일부를 입력해 고르기")
+                    .desired_width(f32::INFINITY),
+            );
+            let start = std::mem::take(&mut form.start);
+            if start {
+                field.request_focus();
+            }
+            if field.changed() {
+                form.selected = 0;
+            }
+            let needle = form.filter.trim().to_lowercase();
+            let shown: Vec<&Item> = form
+                .items
+                .iter()
+                .filter(|item| needle.is_empty() || item.label.to_lowercase().contains(&needle))
+                .collect();
+            let last = shown.len().saturating_sub(1);
+            form.selected = (form.selected + usize::from(down)).saturating_sub(usize::from(up)).min(last);
+            let mut chosen = None;
+            ui.add_space(6.0);
+            if shown.is_empty() {
+                hint(ui, "맞는 항목이 없습니다.", &p);
+            }
+            ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+                for (n, item) in shown.iter().enumerate() {
+                    // Filtered, the items stand without the ones they are in.
+                    let depth = if needle.is_empty() { item.depth.min(6) } else { 0 };
+                    let label = format!("{}{}", "    ".repeat(depth), item.label);
+                    let row = ui
+                        .horizontal(|ui| {
+                            let row = ui.selectable_label(n == form.selected, RichText::new(label).monospace());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{}줄", item.line)).small().color(p.weak));
+                            });
+                            row
+                        })
+                        .inner;
+                    if n == form.selected && (start || up || down) {
+                        row.scroll_to_me(Some(Align::Center));
+                    }
+                    if row.clicked() {
+                        chosen = Some(item.at);
+                    }
+                }
+            });
+            if enter {
+                chosen = chosen.or(shown.get(form.selected).map(|item| item.at));
+            }
+            buttons(ui, |ui| {
+                if secondary(ui, "닫기").clicked() {
+                    return Some(Outcome::Close);
+                }
+                if primary(ui, "이동", &p).clicked() {
+                    chosen = chosen.or(shown.get(form.selected).map(|item| item.at));
+                }
+                chosen.map(Outcome::GoToChar)
             })
         });
         answer(choice, dismissed, Outcome::Close)
@@ -605,6 +709,10 @@ impl MomeApp {
                 if let Some(start) = self.stats.line_start(line) {
                     self.editor.select(start, start);
                 }
+            }
+            Outcome::GoToChar(at) => {
+                self.close_dialog();
+                self.editor.select(at, at);
             }
             Outcome::BrowseFolder => {
                 if let Dialog::Settings(mut form) = dialog {

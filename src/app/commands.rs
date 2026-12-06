@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Event, Key, KeyboardShortcut, Modifiers};
 
-use super::dialogs::{Dialog, FontPicker, GoToForm, HistoryBrowser, SettingsForm};
+use super::dialogs::{Dialog, FontPicker, GoToForm, HistoryBrowser, OutlineForm, SettingsForm};
 use super::findbar::Direction;
 use super::viewer::ViewKind;
 use super::{After, MomeApp};
@@ -49,6 +49,8 @@ pub enum Cmd {
     FindPrev,
     Replace,
     GoTo,
+    /// 이 파일의 목록: the functions and types of a Rust file, to jump to.
+    Outline,
     SelectAll,
     TimeDate,
     ToggleOverwrite,
@@ -61,6 +63,10 @@ pub enum Cmd {
     /// Ctrl+Alt+L: whichever of the two fits the document.
     Reformat,
     ToggleRustFormatOnSave,
+    ToggleRustAutoIndent,
+    ToggleRustAutoClose,
+    /// `cargo check` for the package of the document.
+    CargoCheck,
     ToggleReader,
     ZoomIn,
     ZoomOut,
@@ -108,10 +114,13 @@ const SHORTCUTS: &[(Modifiers, Key, Cmd)] = &[
     (Modifiers::NONE, Key::F3, Cmd::FindNext),
     (CMD, Key::H, Cmd::Replace),
     (CMD, Key::G, Cmd::GoTo),
+    // IntelliJ's "File Structure".
+    (CMD, Key::F12, Cmd::Outline),
     (CMD, Key::E, Cmd::ToggleReader),
     // IntelliJ's "Reformat Code".
     (CMD_ALT, Key::L, Cmd::Reformat),
     (Modifiers::NONE, Key::F5, Cmd::TimeDate),
+    (Modifiers::NONE, Key::F9, Cmd::CargoCheck),
     (CMD, Key::Plus, Cmd::ZoomIn),
     (CMD, Key::Equals, Cmd::ZoomIn),
     (CMD, Key::Minus, Cmd::ZoomOut),
@@ -135,6 +144,9 @@ pub(super) const SHORTCUT_HELP: &[(&str, &str)] = &[
     ("Alt+P / Alt+A / Alt+L", "찾기 표시줄: 바꾸기 / 모두 바꾸기 / 제외"),
     ("Ctrl+Shift+I", "보이지 않는 문자 찾기"),
     ("Ctrl+G", "줄로 이동"),
+    ("Ctrl+F12", "이 파일의 목록 (Rust: 함수·타입으로 이동)"),
+    ("F9", "Rust 검사 (저장하고 cargo check 실행, 오류·경고 목록)"),
+    ("Tab / Shift+Tab", "Rust: 들여쓰기 / 내어쓰기 (선택한 줄 전체)"),
     ("Ctrl+E", "읽기 모드 / 편집 모드 전환 (Markdown·캔버스)"),
     ("Ctrl+Alt+L", "코드 정리 (Rust는 rustfmt로, JSON은 들여쓰기)"),
     ("F5", "시간/날짜 삽입"),
@@ -166,11 +178,13 @@ pub fn shortcut_text(cmd: &Cmd) -> &'static str {
         Cmd::Replace => "Ctrl+R",
         Cmd::FindInvisible => "Ctrl+Shift+I",
         Cmd::GoTo => "Ctrl+G",
+        Cmd::Outline => "Ctrl+F12",
         Cmd::ToggleReader => "Ctrl+E",
         // One key for both: only the one that fits the document can be chosen.
         Cmd::FormatJson | Cmd::FormatRust => "Ctrl+Alt+L",
         Cmd::SelectAll => "Ctrl+A",
         Cmd::TimeDate => "F5",
+        Cmd::CargoCheck => "F9",
         Cmd::ToggleOverwrite => "Insert",
         Cmd::ZoomIn => "Ctrl+더하기",
         Cmd::ZoomOut => "Ctrl+빼기",
@@ -347,6 +361,25 @@ impl MomeApp {
                 let (line, _) = self.stats.line_col(self.editor.cursor(ctx));
                 self.open_dialog(Dialog::GoTo(GoToForm::new(line, self.stats.line_count())));
             }
+            Cmd::Outline => {
+                let items = if self.language() == Some(Language::Rust) {
+                    crate::outline::items(&self.doc.text)
+                } else {
+                    Vec::new()
+                };
+                if self.language() != Some(Language::Rust) {
+                    self.notify("이 파일의 목록은 Rust(.rs) 파일에서 볼 수 있습니다.".to_owned());
+                } else if items.is_empty() {
+                    self.notify(if self.doc.text.len() > crate::rust::MAX_TEXT_LEN {
+                        "파일이 커서(512KB 초과) 목록을 만들지 않습니다.".to_owned()
+                    } else {
+                        "목록에 넣을 함수나 타입(fn, struct, impl 등)이 없습니다.".to_owned()
+                    });
+                } else {
+                    let (line, _) = self.stats.line_col(self.editor.cursor(ctx));
+                    self.open_dialog(Dialog::Outline(OutlineForm::new(items, line)));
+                }
+            }
             Cmd::SelectAll => self.editor.select(0, self.stats.total_chars()),
             Cmd::TimeDate => self.editor.inject(Event::Paste(crate::time::time_date_string())),
             Cmd::ToggleOverwrite => {
@@ -383,6 +416,25 @@ impl MomeApp {
                     "이제 Rust(.rs) 파일을 저장(Ctrl+S)할 때마다 rustfmt로 코드를 정리합니다.".to_owned()
                 } else {
                     "저장할 때 Rust 코드를 정리하지 않습니다.".to_owned()
+                });
+            }
+            Cmd::ToggleRustAutoIndent => {
+                let on = !self.settings.rust_auto_indent;
+                self.change_settings(|s| s.rust_auto_indent = on);
+                self.notify(if on {
+                    "이제 Rust(.rs) 파일에서 Enter를 누르면 다음 코드를 쓸 자리까지 들여씁니다.".to_owned()
+                } else {
+                    "Rust 코드를 자동으로 들여쓰지 않습니다.".to_owned()
+                });
+            }
+            Cmd::CargoCheck => self.start_check(ctx, frame),
+            Cmd::ToggleRustAutoClose => {
+                let on = !self.settings.rust_auto_close;
+                self.change_settings(|s| s.rust_auto_close = on);
+                self.notify(if on {
+                    "이제 Rust(.rs) 파일에서 여는 괄호와 큰따옴표를 입력하면 닫는 짝이 함께 들어갑니다.".to_owned()
+                } else {
+                    "Rust 코드의 괄호를 자동으로 닫지 않습니다.".to_owned()
                 });
             }
             Cmd::ToggleReader => {

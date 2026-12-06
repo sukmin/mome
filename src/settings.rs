@@ -141,6 +141,10 @@ pub struct Settings {
     pub show_invisible: bool,
     /// Number the lines of Rust files in a column left of the text.
     pub show_line_numbers: bool,
+    /// Indent Rust code as it is typed: the Enter key, and closing brackets.
+    pub rust_auto_indent: bool,
+    /// Type the brackets and double quotes of Rust code in pairs.
+    pub rust_auto_close: bool,
     /// Run rustfmt over a Rust file whenever it is saved by hand.
     pub rust_format_on_save: bool,
     pub font: FontChoice,
@@ -164,6 +168,8 @@ impl Default for Settings {
             show_status_bar: true,
             show_invisible: true,
             show_line_numbers: true,
+            rust_auto_indent: true,
+            rust_auto_close: true,
             rust_format_on_save: false,
             font: FontChoice::default(),
             placement: None,

@@ -36,6 +36,7 @@ pub struct Span {
 pub enum Language {
     Dockerfile,
     Rust,
+    Toml,
 }
 
 impl Language {
@@ -43,6 +44,8 @@ impl Language {
     pub fn of(path: &Path) -> Option<Self> {
         if crate::rust::is_rust(path) {
             Some(Self::Rust)
+        } else if crate::toml::is_toml(path) {
+            Some(Self::Toml)
         } else if crate::dockerfile::is_dockerfile(path) {
             Some(Self::Dockerfile)
         } else {
@@ -55,6 +58,7 @@ impl Language {
         match self {
             Self::Dockerfile => crate::dockerfile::spans(text),
             Self::Rust => crate::rust::spans(text),
+            Self::Toml => crate::toml::spans(text),
         }
     }
 }
@@ -70,7 +74,8 @@ mod tests {
         assert_eq!(Language::of(Path::new("Dockerfile")), Some(Language::Dockerfile));
         // The extension decides.
         assert_eq!(Language::of(Path::new("dockerfile.rs")), Some(Language::Rust));
-        for name in ["메모.txt", "rs", "main.rs.bak", "notes.md", "Cargo.toml"] {
+        assert_eq!(Language::of(Path::new("Cargo.toml")), Some(Language::Toml));
+        for name in ["메모.txt", "rs", "main.rs.bak", "notes.md", "toml"] {
             assert_eq!(Language::of(Path::new(name)), None, "{name}");
         }
     }

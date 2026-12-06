@@ -128,6 +128,8 @@ impl MomeApp {
         self.item(ui, "이전 찾기", Cmd::FindPrev, true);
         self.item(ui, "바꾸기…", Cmd::Replace, true);
         self.item(ui, "줄로 이동…", Cmd::GoTo, true);
+        let rust = self.language() == Some(Language::Rust);
+        self.item(ui, "이 파일의 목록… (Rust)", Cmd::Outline, rust);
         self.item(ui, "보이지 않는 문자 찾기…", Cmd::FindInvisible, true);
         ui.separator();
         self.item(ui, "모두 선택", Cmd::SelectAll, true);
@@ -164,8 +166,14 @@ impl MomeApp {
         self.item(ui, "JSON 정리", Cmd::FormatJson, json);
         let rust = self.language() == Some(Language::Rust);
         self.item(ui, "Rust 코드 정리", Cmd::FormatRust, rust);
+        let cargo = self.doc.path.is_some() && matches!(self.language(), Some(Language::Rust | Language::Toml));
+        self.item(ui, "Rust 검사 (cargo check)", Cmd::CargoCheck, cargo);
         let on_save = self.settings.rust_format_on_save;
         self.check_item(ui, "저장할 때 Rust 코드 정리", on_save, Cmd::ToggleRustFormatOnSave);
+        let auto_indent = self.settings.rust_auto_indent;
+        self.check_item(ui, "Rust 자동 들여쓰기", auto_indent, Cmd::ToggleRustAutoIndent);
+        let auto_close = self.settings.rust_auto_close;
+        self.check_item(ui, "Rust 괄호 자동 닫기", auto_close, Cmd::ToggleRustAutoClose);
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {

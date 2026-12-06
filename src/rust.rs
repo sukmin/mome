@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::syntax::{Kind, Span};
 
 /// Bigger files stay plain: the colors are worked out for every layout.
-const MAX_TEXT_LEN: usize = 512 * 1024;
+pub(crate) const MAX_TEXT_LEN: usize = 512 * 1024;
 /// An attribute still open after this many bytes is taken for one being typed.
 const MAX_ATTRIBUTE: usize = 4096;
 /// The longest character literal: `'\u{10FFFF}'`.
